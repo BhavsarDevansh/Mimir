@@ -1,0 +1,24 @@
+[package]
+name = "mimir-memory"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Mimir's memory boundary: a small Memory trait over the Hindsight HTTP API, plus document and tag conventions"
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+wiremock = { workspace = true }

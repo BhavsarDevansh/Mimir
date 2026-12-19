@@ -1,13 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["mimir", "mimir-api-types", "mimir-client", "mimir-connectors", "mimir-core", "mimir-knowledge", "mimir-server", "mimir-test-support"]
+members = [
+    "mimir",
+    "mimir-core",
+    "mimir-memory",
+    "mimir-agency",
+    "mimir-calendar",
+]
 default-members = ["mimir"]
 
-[workspace.dependencies]
-sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate"] }
-
 [workspace.package]
-version = "0.164.0"
+version = "0.165.0"
 authors = ["BhavsarDevansh"]
 license = "GPL-3.0"
 description = "A persistent personal intelligence that learns from your life"
@@ -16,13 +19,29 @@ homepage = "https://github.com/BhavsarDevansh/Mimir"
 edition = "2024"
 rust-version = "1.85"
 
-[patch.crates-io]
-# proc-macro-error2 v2.0.1 is abandoned upstream (last crates.io release
-# 2024-09) and triggers rustc future-incompat lint E0365 (`pub use proc_macro`
-# re-exports a private extern crate), which becomes a hard build error on a
-# future toolchain. tabled 0.21 -> tabled_derive 0.11 still depends on it and
-# no fixed release exists (tabled master has already dropped the dependency,
-# so this patch can be removed once a tabled release without proc-macro-error2
-# ships), so a patched copy is vendored at vendor/proc-macro-error2 with the
-# one-line rustc-suggested fix (issue #446).
-proc-macro-error2 = { path = "vendor/proc-macro-error2" }
+[workspace.dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros", "tokio", "json"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+dirs = "6.0"
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+humantime = "2.4"
+icalendar = "0.17"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "rustls-native-certs"] }
+roxmltree = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "chrono", "uuid"] }
+tempfile = "3"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "signal", "fs", "process"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+wiremock = "0.6"

@@ -1,0 +1,938 @@
+//! The operational ledger: a small SQLite store for the things the agency
+//! needs in order to run safely, never a knowledge store.
+//!
+//! Tables: calendar events (the minimal typed record a rule can key on),
+//! triggers (deduped inbox), decisions (audit with evidence ids), approvals
+//! (the user's inbox), rule state (cooldowns), and webhook dedupe.
+
+use std::path::Path;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use mimir_memory::Evidence;
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+
+use crate::actions::DeliverAction;
+use crate::error::AgencyError;
+use crate::event::{CalendarEvent, EventKind};
+use crate::trigger::{Trigger, TriggerKind, TriggerPayload};
+
+fn fmt_ts(ts: DateTime<Utc>) -> String {
+    ts.to_rfc3339()
+}
+
+fn parse_ts(raw: &str) -> Result<DateTime<Utc>, AgencyError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|e| AgencyError::Ledger(format!("invalid stored timestamp `{raw}`: {e}")))
+}
+
+fn parse_opt_ts(raw: Option<String>) -> Result<Option<DateTime<Utc>>, AgencyError> {
+    match raw {
+        Some(s) => Ok(Some(parse_ts(&s)?)),
+        None => Ok(None),
+    }
+}
+
+/// Status of an approval in the user's inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    /// Waiting for the user.
+    Pending,
+    /// Approved and delivered.
+    Executed,
+    /// Rejected by the user.
+    Rejected,
+    /// Approved but delivery failed.
+    Failed,
+}
+
+impl ApprovalStatus {
+    /// Wire value stored in SQLite.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Executed => "executed",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parse a stored wire value.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "executed" => Some(Self::Executed),
+            "rejected" => Some(Self::Rejected),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// One decision record: what a rule did for a trigger, and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    /// Decision id.
+    pub id: String,
+    /// The trigger that caused it.
+    pub trigger_id: String,
+    /// The rule that matched.
+    pub rule_name: String,
+    /// The rule version at decision time.
+    pub rule_version: u32,
+    /// The deterministic score.
+    pub score: f64,
+    /// Outcome wire value (`suggested`, `notified`, `ignored`, …).
+    pub outcome: String,
+    /// Human-readable reason.
+    pub reason: String,
+    /// Evidence the decision was based on.
+    pub evidence: Vec<Evidence>,
+    /// When the decision was made.
+    pub created_at: DateTime<Utc>,
+}
+
+/// A queued suggestion awaiting the user's approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Approval {
+    /// Approval id.
+    pub id: String,
+    /// The decision that produced it.
+    pub decision_id: String,
+    /// The rule that produced it.
+    pub rule_name: String,
+    /// The trigger that caused it.
+    pub trigger_id: String,
+    /// Title shown in the inbox.
+    pub title: String,
+    /// Body (e.g. the agent's brief).
+    pub body: String,
+    /// Current status.
+    pub status: ApprovalStatus,
+    /// What will happen if the user approves.
+    pub deliver: DeliverAction,
+    /// Evidence behind the suggestion.
+    pub evidence: Vec<Evidence>,
+    /// When it was created.
+    pub created_at: DateTime<Utc>,
+    /// When the user decided.
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+/// The operational ledger.
+#[derive(Debug, Clone)]
+pub struct Ledger {
+    pool: SqlitePool,
+}
+
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS events (
+        id TEXT PRIMARY KEY,
+        account TEXT NOT NULL,
+        source TEXT NOT NULL,
+        key TEXT NOT NULL,
+        uid TEXT,
+        title TEXT NOT NULL,
+        starts_at TEXT NOT NULL,
+        ends_at TEXT,
+        location TEXT,
+        description TEXT,
+        status TEXT,
+        recurrence_rule TEXT,
+        attendees_json TEXT NOT NULL DEFAULT '[]',
+        organizer TEXT,
+        event_kind TEXT NOT NULL,
+        document_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        triggered_at TEXT
+    )",
+    "CREATE TABLE IF NOT EXISTS triggers (
+        id TEXT PRIMARY KEY,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        processed_at TEXT
+    )",
+    "CREATE TABLE IF NOT EXISTS decisions (
+        id TEXT PRIMARY KEY,
+        trigger_id TEXT NOT NULL,
+        rule_name TEXT NOT NULL,
+        rule_version INTEGER NOT NULL,
+        score REAL NOT NULL,
+        outcome TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        evidence_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS approvals (
+        id TEXT PRIMARY KEY,
+        decision_id TEXT NOT NULL,
+        rule_name TEXT NOT NULL,
+        trigger_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        status TEXT NOT NULL,
+        deliver_json TEXT NOT NULL,
+        evidence_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+    )",
+    "CREATE TABLE IF NOT EXISTS rule_state (
+        rule_name TEXT PRIMARY KEY,
+        last_fired_at TEXT,
+        fire_count INTEGER NOT NULL DEFAULT 0
+    )",
+    "CREATE TABLE IF NOT EXISTS webhook_events (
+        event_id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        received_at TEXT NOT NULL
+    )",
+];
+
+impl Ledger {
+    async fn from_pool(pool: SqlitePool) -> Result<Self, AgencyError> {
+        for statement in SCHEMA {
+            sqlx::raw_sql(*statement).execute(&pool).await?;
+        }
+        Ok(Self { pool })
+    }
+
+    /// Open (creating if missing) the ledger at `path`.
+    pub async fn open(path: &Path) -> Result<Self, AgencyError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await?;
+        Self::from_pool(pool).await
+    }
+
+    /// Open an ephemeral in-memory ledger (tests).
+    pub async fn open_in_memory() -> Result<Self, AgencyError> {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?
+            .journal_mode(SqliteJournalMode::Memory);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        Self::from_pool(pool).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Events
+    // -----------------------------------------------------------------------
+
+    /// Insert or update a calendar event record.
+    pub async fn upsert_event(
+        &self,
+        event: &CalendarEvent,
+        now: DateTime<Utc>,
+    ) -> Result<(), AgencyError> {
+        let attendees = serde_json::to_string(&event.attendees)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO events (
+                id, account, source, key, uid, title, starts_at, ends_at, location,
+                description, status, recurrence_rule, attendees_json, organizer,
+                event_kind, document_id, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                account=excluded.account, source=excluded.source, key=excluded.key,
+                uid=excluded.uid, title=excluded.title, starts_at=excluded.starts_at,
+                ends_at=excluded.ends_at, location=excluded.location,
+                description=excluded.description, status=excluded.status,
+                recurrence_rule=excluded.recurrence_rule,
+                attendees_json=excluded.attendees_json, organizer=excluded.organizer,
+                event_kind=excluded.event_kind, document_id=excluded.document_id,
+                updated_at=excluded.updated_at, triggered_at=NULL",
+        )
+        .bind(&event.id)
+        .bind(&event.account)
+        .bind(&event.source)
+        .bind(&event.key)
+        .bind(&event.uid)
+        .bind(&event.title)
+        .bind(fmt_ts(event.starts_at))
+        .bind(event.ends_at.map(fmt_ts))
+        .bind(&event.location)
+        .bind(&event.description)
+        .bind(&event.status)
+        .bind(&event.recurrence_rule)
+        .bind(attendees)
+        .bind(&event.organizer)
+        .bind(event.event_kind.as_str())
+        .bind(&event.document_id)
+        .bind(fmt_ts(now))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<CalendarEvent, AgencyError> {
+        let attendees_json: String = row.try_get("attendees_json")?;
+        let attendees: Vec<String> = serde_json::from_str(&attendees_json)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        let kind_raw: String = row.try_get("event_kind")?;
+        let event_kind = EventKind::parse(&kind_raw).unwrap_or(EventKind::Appointment);
+        Ok(CalendarEvent {
+            id: row.try_get("id")?,
+            account: row.try_get("account")?,
+            source: row.try_get("source")?,
+            key: row.try_get("key")?,
+            uid: row.try_get("uid")?,
+            title: row.try_get("title")?,
+            starts_at: parse_ts(&row.try_get::<String, _>("starts_at")?)?,
+            ends_at: parse_opt_ts(row.try_get("ends_at")?)?,
+            location: row.try_get("location")?,
+            description: row.try_get("description")?,
+            status: row.try_get("status")?,
+            recurrence_rule: row.try_get("recurrence_rule")?,
+            attendees,
+            organizer: row.try_get("organizer")?,
+            event_kind,
+            document_id: row.try_get("document_id")?,
+        })
+    }
+
+    /// Every stored event, ordered by start time.
+    pub async fn events(&self) -> Result<Vec<CalendarEvent>, AgencyError> {
+        let rows = sqlx::query("SELECT * FROM events ORDER BY starts_at ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(Self::row_to_event).collect()
+    }
+
+    /// Upcoming, not-yet-triggered, non-cancelled events within the window.
+    pub async fn due_event_triggers(
+        &self,
+        now: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<CalendarEvent>, AgencyError> {
+        let rows = sqlx::query(
+            "SELECT * FROM events
+             WHERE triggered_at IS NULL
+               AND starts_at > ?
+               AND starts_at <= ?
+               AND (status IS NULL OR UPPER(status) != 'CANCELLED')
+             ORDER BY starts_at ASC
+             LIMIT 50",
+        )
+        .bind(fmt_ts(now))
+        .bind(fmt_ts(until))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::row_to_event).collect()
+    }
+
+    /// Mark an event's upcoming trigger as emitted.
+    pub async fn mark_event_triggered(
+        &self,
+        event_id: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), AgencyError> {
+        sqlx::query("UPDATE events SET triggered_at = ? WHERE id = ?")
+            .bind(fmt_ts(at))
+            .bind(event_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Triggers
+    // -----------------------------------------------------------------------
+
+    /// Insert a trigger, deduped by `dedupe_key`.
+    ///
+    /// Returns `true` when the trigger was new and inserted, `false` when a
+    /// trigger with the same dedupe key already existed.
+    pub async fn insert_trigger(
+        &self,
+        trigger: &Trigger,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AgencyError> {
+        let payload = serde_json::to_string(&trigger.payload)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        let tags =
+            serde_json::to_string(&trigger.tags).map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO triggers
+                (id, dedupe_key, kind, occurred_at, tags_json, payload_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&trigger.id)
+        .bind(&trigger.dedupe_key)
+        .bind(trigger.kind.as_str())
+        .bind(fmt_ts(trigger.occurred_at))
+        .bind(tags)
+        .bind(payload)
+        .bind(fmt_ts(now))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Mark a trigger as processed.
+    pub async fn mark_trigger_processed(
+        &self,
+        trigger_id: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), AgencyError> {
+        sqlx::query("UPDATE triggers SET processed_at = ? WHERE id = ?")
+            .bind(fmt_ts(at))
+            .bind(trigger_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    fn row_to_trigger(row: &sqlx::sqlite::SqliteRow) -> Result<Trigger, AgencyError> {
+        let kind_raw: String = row.try_get("kind")?;
+        let kind = match kind_raw.as_str() {
+            "timer" => TriggerKind::Timer,
+            "connector" => TriggerKind::Connector,
+            "memory" => TriggerKind::Memory,
+            other => {
+                return Err(AgencyError::Ledger(format!(
+                    "unknown trigger kind `{other}`"
+                )));
+            }
+        };
+        let tags_json: String = row.try_get("tags_json")?;
+        let tags: Vec<String> =
+            serde_json::from_str(&tags_json).map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        let payload_json: String = row.try_get("payload_json")?;
+        let payload: TriggerPayload = serde_json::from_str(&payload_json)
+            .map_err(|e| AgencyError::Ledger(format!("invalid stored trigger payload: {e}")))?;
+        Ok(Trigger {
+            id: row.try_get("id")?,
+            kind,
+            occurred_at: parse_ts(&row.try_get::<String, _>("occurred_at")?)?,
+            dedupe_key: row.try_get("dedupe_key")?,
+            tags,
+            payload,
+        })
+    }
+
+    /// Triggers that were inserted but never processed (recovery on startup).
+    pub async fn pending_triggers(&self) -> Result<Vec<Trigger>, AgencyError> {
+        let rows = sqlx::query(
+            "SELECT * FROM triggers WHERE processed_at IS NULL ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::row_to_trigger).collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Decisions
+    // -----------------------------------------------------------------------
+
+    /// Record a decision.
+    pub async fn record_decision(&self, decision: &DecisionRecord) -> Result<(), AgencyError> {
+        let evidence = serde_json::to_string(&decision.evidence)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO decisions
+                (id, trigger_id, rule_name, rule_version, score, outcome, reason, evidence_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&decision.id)
+        .bind(&decision.trigger_id)
+        .bind(&decision.rule_name)
+        .bind(i64::from(decision.rule_version))
+        .bind(decision.score)
+        .bind(&decision.outcome)
+        .bind(&decision.reason)
+        .bind(evidence)
+        .bind(fmt_ts(decision.created_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    fn row_to_decision(row: &sqlx::sqlite::SqliteRow) -> Result<DecisionRecord, AgencyError> {
+        let evidence_json: String = row.try_get("evidence_json")?;
+        let evidence: Vec<Evidence> = serde_json::from_str(&evidence_json)
+            .map_err(|e| AgencyError::Ledger(format!("invalid stored evidence: {e}")))?;
+        let rule_version: i64 = row.try_get("rule_version")?;
+        Ok(DecisionRecord {
+            id: row.try_get("id")?,
+            trigger_id: row.try_get("trigger_id")?,
+            rule_name: row.try_get("rule_name")?,
+            rule_version: u32::try_from(rule_version).unwrap_or(0),
+            score: row.try_get("score")?,
+            outcome: row.try_get("outcome")?,
+            reason: row.try_get("reason")?,
+            evidence,
+            created_at: parse_ts(&row.try_get::<String, _>("created_at")?)?,
+        })
+    }
+
+    /// The most recent decisions, newest first.
+    pub async fn decisions(&self, limit: u32) -> Result<Vec<DecisionRecord>, AgencyError> {
+        let rows = sqlx::query("SELECT * FROM decisions ORDER BY created_at DESC, id DESC LIMIT ?")
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(Self::row_to_decision).collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Approvals
+    // -----------------------------------------------------------------------
+
+    fn row_to_approval(row: &sqlx::sqlite::SqliteRow) -> Result<Approval, AgencyError> {
+        let status_raw: String = row.try_get("status")?;
+        let status = ApprovalStatus::parse(&status_raw).ok_or_else(|| {
+            AgencyError::Ledger(format!("unknown approval status `{status_raw}`"))
+        })?;
+        let deliver_json: String = row.try_get("deliver_json")?;
+        let deliver: DeliverAction = serde_json::from_str(&deliver_json)
+            .map_err(|e| AgencyError::Ledger(format!("invalid stored deliver action: {e}")))?;
+        let evidence_json: String = row.try_get("evidence_json")?;
+        let evidence: Vec<Evidence> = serde_json::from_str(&evidence_json)
+            .map_err(|e| AgencyError::Ledger(format!("invalid stored evidence: {e}")))?;
+        Ok(Approval {
+            id: row.try_get("id")?,
+            decision_id: row.try_get("decision_id")?,
+            rule_name: row.try_get("rule_name")?,
+            trigger_id: row.try_get("trigger_id")?,
+            title: row.try_get("title")?,
+            body: row.try_get("body")?,
+            status,
+            deliver,
+            evidence,
+            created_at: parse_ts(&row.try_get::<String, _>("created_at")?)?,
+            decided_at: parse_opt_ts(row.try_get("decided_at")?)?,
+        })
+    }
+
+    /// Insert a new approval.
+    pub async fn create_approval(&self, approval: &Approval) -> Result<(), AgencyError> {
+        let deliver = serde_json::to_string(&approval.deliver)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        let evidence = serde_json::to_string(&approval.evidence)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO approvals
+                (id, decision_id, rule_name, trigger_id, title, body, status, deliver_json,
+                 evidence_json, created_at, decided_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&approval.id)
+        .bind(&approval.decision_id)
+        .bind(&approval.rule_name)
+        .bind(&approval.trigger_id)
+        .bind(&approval.title)
+        .bind(&approval.body)
+        .bind(approval.status.as_str())
+        .bind(deliver)
+        .bind(evidence)
+        .bind(fmt_ts(approval.created_at))
+        .bind(approval.decided_at.map(fmt_ts))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Fetch one approval by id.
+    pub async fn approval(&self, id: &str) -> Result<Option<Approval>, AgencyError> {
+        let row = sqlx::query("SELECT * FROM approvals WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(Self::row_to_approval).transpose()
+    }
+
+    /// Pending approvals, oldest first.
+    pub async fn pending_approvals(&self) -> Result<Vec<Approval>, AgencyError> {
+        let rows = sqlx::query(
+            "SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::row_to_approval).collect()
+    }
+
+    /// All approvals, newest first (for history).
+    pub async fn approvals(&self, limit: u32) -> Result<Vec<Approval>, AgencyError> {
+        let rows = sqlx::query("SELECT * FROM approvals ORDER BY created_at DESC, id DESC LIMIT ?")
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(Self::row_to_approval).collect()
+    }
+
+    /// Update an approval's status and decision time.
+    pub async fn set_approval_status(
+        &self,
+        id: &str,
+        status: ApprovalStatus,
+        decided_at: Option<DateTime<Utc>>,
+    ) -> Result<(), AgencyError> {
+        sqlx::query("UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?")
+            .bind(status.as_str())
+            .bind(decided_at.map(fmt_ts))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule state
+    // -----------------------------------------------------------------------
+
+    /// When a rule last fired (suggested / notified), if ever.
+    pub async fn rule_last_fired(
+        &self,
+        rule_name: &str,
+    ) -> Result<Option<DateTime<Utc>>, AgencyError> {
+        let row = sqlx::query("SELECT last_fired_at FROM rule_state WHERE rule_name = ?")
+            .bind(rule_name)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => parse_opt_ts(row.try_get("last_fired_at")?),
+            None => Ok(None),
+        }
+    }
+
+    /// Record that a rule fired at `at` (updates cooldown state).
+    pub async fn touch_rule_fired(
+        &self,
+        rule_name: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), AgencyError> {
+        sqlx::query(
+            "INSERT INTO rule_state (rule_name, last_fired_at, fire_count)
+             VALUES (?, ?, 1)
+             ON CONFLICT(rule_name) DO UPDATE SET
+                last_fired_at = excluded.last_fired_at,
+                fire_count = rule_state.fire_count + 1",
+        )
+        .bind(rule_name)
+        .bind(fmt_ts(at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// How many times a rule has fired.
+    pub async fn rule_fire_count(&self, rule_name: &str) -> Result<u32, AgencyError> {
+        let row = sqlx::query("SELECT fire_count FROM rule_state WHERE rule_name = ?")
+            .bind(rule_name)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => {
+                let count: i64 = row.try_get("fire_count")?;
+                Ok(u32::try_from(count).unwrap_or(0))
+            }
+            None => Ok(0),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Webhook dedupe
+    // -----------------------------------------------------------------------
+
+    /// Record a webhook delivery id. Returns `true` when new, `false` when a
+    /// delivery with the same event id was already seen.
+    pub async fn insert_webhook_event(
+        &self,
+        event_id: &str,
+        event_type: &str,
+        received_at: DateTime<Utc>,
+    ) -> Result<bool, AgencyError> {
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO webhook_events (event_id, event_type, received_at) VALUES (?, ?, ?)",
+        )
+        .bind(event_id)
+        .bind(event_type)
+        .bind(fmt_ts(received_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trigger::{EventUpcoming, MemoryChanged};
+    use mimir_calendar::RawVEvent;
+
+    fn at(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn sample_event(uid: &str, starts: &str) -> CalendarEvent {
+        let v = RawVEvent {
+            uid: Some(uid.into()),
+            summary: Some("Flight NZ123".into()),
+            starts_at: Some(at(starts)),
+            ends_at: None,
+            location: Some("Auckland Airport".into()),
+            description: None,
+            status: None,
+            recurrence_rule: None,
+            attendees: vec!["Alice".into()],
+            organizer: None,
+        };
+        CalendarEvent::from_vevent(&v, "default", None).unwrap()
+    }
+
+    fn sample_trigger(key: &str) -> Trigger {
+        Trigger::new(
+            TriggerKind::Connector,
+            key,
+            at("2026-12-19T12:00:00Z"),
+            vec!["src:calendar".into()],
+            TriggerPayload::EventUpcoming(EventUpcoming {
+                event_id: "calendar:default:uid-1".into(),
+                title: "Flight NZ123".into(),
+                starts_at: at("2026-12-20T09:00:00Z"),
+                ends_at: None,
+                location: Some("Auckland Airport".into()),
+                event_kind: "flight".into(),
+                attendees: vec!["Alice".into()],
+                document_id: Some("mimir:calendar:default:uid-1".into()),
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn open_creates_parent_dirs_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("ledger.sqlite");
+        let ledger = Ledger::open(&path).await.unwrap();
+        ledger
+            .upsert_event(
+                &sample_event("uid-1", "2026-12-20T09:00:00Z"),
+                at("2026-12-19T12:00:00Z"),
+            )
+            .await
+            .unwrap();
+        drop(ledger);
+        let reopened = Ledger::open(&path).await.unwrap();
+        assert_eq!(reopened.events().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn event_upsert_replaces_and_clears_triggered_flag() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-19T12:00:00Z");
+        let event = sample_event("uid-1", "2026-12-20T09:00:00Z");
+        ledger.upsert_event(&event, now).await.unwrap();
+        ledger.mark_event_triggered(&event.id, now).await.unwrap();
+        assert!(
+            ledger
+                .due_event_triggers(now, at("2026-12-21T00:00:00Z"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        ledger.upsert_event(&event, now).await.unwrap();
+        assert_eq!(
+            ledger
+                .due_event_triggers(now, at("2026-12-21T00:00:00Z"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn due_event_triggers_respects_window_and_cancel() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-19T12:00:00Z");
+        ledger
+            .upsert_event(&sample_event("soon", "2026-12-20T09:00:00Z"), now)
+            .await
+            .unwrap();
+        ledger
+            .upsert_event(&sample_event("far", "2026-12-25T09:00:00Z"), now)
+            .await
+            .unwrap();
+        ledger
+            .upsert_event(&sample_event("past", "2026-12-18T09:00:00Z"), now)
+            .await
+            .unwrap();
+        let mut cancelled = sample_event("cancelled", "2026-12-20T10:00:00Z");
+        cancelled.status = Some("CANCELLED".into());
+        ledger.upsert_event(&cancelled, now).await.unwrap();
+
+        let due = ledger
+            .due_event_triggers(now, at("2026-12-20T12:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].uid.as_deref(), Some("soon"));
+    }
+
+    #[tokio::test]
+    async fn trigger_insert_dedupes_and_round_trips() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-19T12:00:00Z");
+        let trigger = sample_trigger("event.upcoming:x");
+        assert!(ledger.insert_trigger(&trigger, now).await.unwrap());
+        let duplicate = sample_trigger("event.upcoming:x");
+        assert!(!ledger.insert_trigger(&duplicate, now).await.unwrap());
+        let pending = ledger.pending_triggers().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0], trigger);
+        ledger
+            .mark_trigger_processed(&trigger.id, now)
+            .await
+            .unwrap();
+        assert!(ledger.pending_triggers().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn decisions_round_trip_with_evidence() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let decision = DecisionRecord {
+            id: "d1".into(),
+            trigger_id: "t1".into(),
+            rule_name: "flight.prep".into(),
+            rule_version: 3,
+            score: 0.72,
+            outcome: "suggested".into(),
+            reason: "policy mode suggest".into(),
+            evidence: vec![Evidence {
+                id: "mem-1".into(),
+                text: "Prefers aisle seats".into(),
+                fact_type: Some("observation".into()),
+                context: None,
+                document_id: Some("mimir:session:1".into()),
+                tags: vec!["dom:travel".into()],
+                score: Some(0.9),
+                mentioned_at: None,
+            }],
+            created_at: at("2026-12-19T12:00:00Z"),
+        };
+        ledger.record_decision(&decision).await.unwrap();
+        let decisions = ledger.decisions(10).await.unwrap();
+        assert_eq!(decisions, vec![decision]);
+    }
+
+    #[tokio::test]
+    async fn approvals_round_trip_and_filter_pending() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let approval = Approval {
+            id: "a1".into(),
+            decision_id: "d1".into(),
+            rule_name: "flight.prep".into(),
+            trigger_id: "t1".into(),
+            title: "Upcoming flight".into(),
+            body: "Brief".into(),
+            status: ApprovalStatus::Pending,
+            deliver: DeliverAction::Notify {
+                title: "Upcoming flight".into(),
+                body: "Brief".into(),
+            },
+            evidence: vec![],
+            created_at: at("2026-12-19T12:00:00Z"),
+            decided_at: None,
+        };
+        ledger.create_approval(&approval).await.unwrap();
+        assert_eq!(
+            ledger.pending_approvals().await.unwrap(),
+            vec![approval.clone()]
+        );
+        ledger
+            .set_approval_status(
+                "a1",
+                ApprovalStatus::Executed,
+                Some(at("2026-12-19T13:00:00Z")),
+            )
+            .await
+            .unwrap();
+        assert!(ledger.pending_approvals().await.unwrap().is_empty());
+        let stored = ledger.approval("a1").await.unwrap().unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Executed);
+        assert_eq!(stored.decided_at, Some(at("2026-12-19T13:00:00Z")));
+    }
+
+    #[tokio::test]
+    async fn rule_state_tracks_last_fired_and_count() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        assert_eq!(ledger.rule_last_fired("r").await.unwrap(), None);
+        ledger
+            .touch_rule_fired("r", at("2026-12-19T12:00:00Z"))
+            .await
+            .unwrap();
+        ledger
+            .touch_rule_fired("r", at("2026-12-19T14:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ledger.rule_last_fired("r").await.unwrap(),
+            Some(at("2026-12-19T14:00:00Z"))
+        );
+        assert_eq!(ledger.rule_fire_count("r").await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn webhook_dedupe() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-19T12:00:00Z");
+        assert!(
+            ledger
+                .insert_webhook_event("evt-1", "retain.completed", now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !ledger
+                .insert_webhook_event("evt-1", "retain.completed", now)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_changed_trigger_round_trips() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-19T12:00:00Z");
+        let trigger = Trigger::new(
+            TriggerKind::Memory,
+            "evt-9",
+            now,
+            vec!["dom:travel".into()],
+            TriggerPayload::MemoryChanged(MemoryChanged {
+                event: "retain.completed".into(),
+                bank_id: "devansh".into(),
+                operation_id: Some("op-1".into()),
+                status: Some("completed".into()),
+                document_id: Some("mimir:session:1".into()),
+                tags: vec!["dom:travel".into()],
+                summary: Some("retained".into()),
+            }),
+        );
+        ledger.insert_trigger(&trigger, now).await.unwrap();
+        let pending = ledger.pending_triggers().await.unwrap();
+        assert_eq!(pending, vec![trigger]);
+    }
+}

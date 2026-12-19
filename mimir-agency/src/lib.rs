@@ -1,0 +1,55 @@
+//! Mimir's agency layer.
+//!
+//! The memory lives in Hindsight; this crate is the part that decides and
+//! acts on it:
+//!
+//! * [`trigger`] — what wakes the daemon (timer, connector record, memory
+//!   change from a Hindsight webhook).
+//! * [`rule`] — versioned TOML rules: trigger → evidence → policy → action.
+//! * [`scoring`] / [`policy`] — the deterministic score and the single policy
+//!   point (mode, min score, cooldown, quiet hours).
+//! * [`ledger`] — the small operational SQLite store (events, triggers,
+//!   decisions, approvals, rule state, webhook dedupe). Never a knowledge
+//!   store.
+//! * [`engine`] — processes a trigger end to end, drafts or executes the
+//!   action, records the decision with its evidence ids, and retains the
+//!   outcome as feedback.
+//! * [`actions`] — the typed deliver actions (`notify` for now), the
+//!   [`Notifier`] and [`AgentRunner`] boundaries, and the clock.
+//! * [`scheduler`] — turns upcoming calendar records into `event.upcoming`
+//!   triggers.
+//! * [`webhook`] — Hindsight webhook signature verification and event → trigger
+//!   mapping.
+//! * [`feedback`] — the outcome/feedback documents that close the learning
+//!   loop back into the memory bank.
+
+#![deny(unsafe_code)]
+
+pub mod actions;
+pub mod clock;
+pub mod engine;
+pub mod error;
+pub mod event;
+pub mod feedback;
+pub mod ledger;
+pub mod policy;
+pub mod rule;
+pub mod scheduler;
+pub mod scoring;
+pub mod trigger;
+pub mod webhook;
+
+pub use actions::{
+    AgentRunOutput, AgentRunRequest, AgentRunner, DeliverAction, LogNotifier, Notifier,
+    RecordingNotifier, SystemNotifier,
+};
+pub use clock::{Clock, FixedClock, SystemClock};
+pub use engine::{AgencyEngine, DecisionOutcome};
+pub use error::AgencyError;
+pub use event::{CalendarEvent, EventKind, classify_event};
+pub use ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger};
+pub use policy::{PolicyDecision, QuietHours};
+pub use rule::{Rule, RuleSet};
+pub use scheduler::{due_event_triggers, upcoming_event_trigger};
+pub use scoring::Score;
+pub use trigger::{EventUpcoming, MemoryChanged, Trigger, TriggerKind, TriggerPayload};

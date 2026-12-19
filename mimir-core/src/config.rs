@@ -1,0 +1,405 @@
+//! Mimir configuration.
+//!
+//! Loaded from `~/.config/mimir/config.toml` (or `MIMIR_CONFIG`); every field
+//! has a default so Mimir starts with no config file. A few environment
+//! variables override the common settings for tests and one-off runs.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Configuration load error.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// Reading the config file failed.
+    #[error("failed to read config file {path}: {source}")]
+    Io {
+        /// The file that failed.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The config file was not valid TOML for Mimir's shape.
+    #[error("invalid config file {path}: {source}")]
+    Parse {
+        /// The file that failed.
+        path: PathBuf,
+        /// Underlying TOML error.
+        #[source]
+        source: toml::de::Error,
+    },
+}
+
+/// Top-level Mimir configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Config {
+    /// The LLM used by the harness.
+    pub llm: LlmConfig,
+    /// The memory backend (Hindsight).
+    pub memory: MemoryConfig,
+    /// Harness budgets and prompt.
+    pub agent: AgentConfig,
+    /// Daemon listen address, webhook secret, scheduler cadence.
+    pub daemon: DaemonConfig,
+    /// Optional path overrides (defaults are derived from the OS dirs).
+    pub paths: PathsConfig,
+}
+
+/// LLM provider settings (OpenAI-compatible chat completions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    /// Base URL, e.g. `https://api.openai.com/v1`.
+    pub base_url: String,
+    /// API key (sent as `Authorization: Bearer` when non-empty).
+    pub api_key: String,
+    /// Model name.
+    pub model: String,
+    /// Optional `max_tokens` for each completion.
+    pub max_tokens: Option<u32>,
+    /// Optional sampling temperature.
+    pub temperature: Option<f32>,
+    /// Request timeout in seconds.
+    pub timeout_secs: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: String::new(),
+            model: "gpt-4o-mini".into(),
+            max_tokens: Some(1024),
+            temperature: None,
+            timeout_secs: 120,
+        }
+    }
+}
+
+/// Hindsight memory settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    /// Base URL of the Hindsight API.
+    pub hindsight_url: String,
+    /// Bank id — the single personal bank Mimir shares with the other agents.
+    pub bank: String,
+    /// Optional bearer token for Hindsight deployments with API auth.
+    pub api_key: Option<String>,
+    /// Request timeout in seconds.
+    pub timeout_secs: u64,
+    /// Prefix for document ids Mimir writes (kept as `mimir` by convention).
+    pub document_prefix: String,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            hindsight_url: "http://127.0.0.1:8888".into(),
+            bank: "devansh".into(),
+            api_key: None,
+            timeout_secs: 120,
+            document_prefix: "mimir".into(),
+        }
+    }
+}
+
+/// Harness budgets and prompt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    /// Maximum tool-call rounds per harness run.
+    pub max_rounds: u8,
+    /// Wall-clock budget per harness run, in seconds.
+    pub max_seconds: u64,
+    /// Optional system prompt override.
+    pub system_prompt: Option<String>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            max_rounds: 6,
+            max_seconds: 120,
+            system_prompt: None,
+        }
+    }
+}
+
+/// How the daemon delivers notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationMode {
+    /// OS notifications (macOS Notification Centre via `osascript`; logged on
+    /// other platforms).
+    #[default]
+    System,
+    /// Log notifications only (headless machines, tests).
+    Log,
+}
+
+/// Daemon settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonConfig {
+    /// Loopback address the daemon serves its API on.
+    pub listen: String,
+    /// Optional HMAC secret for the Hindsight webhook receiver.
+    pub webhook_secret: Option<String>,
+    /// How far ahead the scheduler looks for upcoming calendar events, in hours.
+    pub calendar_lookahead_hours: u32,
+    /// Scheduler tick interval, in seconds.
+    pub scheduler_interval_secs: u64,
+    /// How notifications are delivered.
+    pub notifications: NotificationMode,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:7777".into(),
+            webhook_secret: None,
+            calendar_lookahead_hours: 24,
+            scheduler_interval_secs: 20,
+            notifications: NotificationMode::System,
+        }
+    }
+}
+
+/// Optional path overrides. When `None`, OS-idiomatic defaults are used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PathsConfig {
+    /// Override the data directory (ledger, logs, pid file).
+    pub data_dir: Option<PathBuf>,
+    /// Override the rules directory.
+    pub rules_dir: Option<PathBuf>,
+}
+
+impl Config {
+    /// The default config file path (`~/.config/mimir/config.toml`, or
+    /// `MIMIR_CONFIG`).
+    pub fn default_config_path() -> PathBuf {
+        if let Ok(path) = std::env::var("MIMIR_CONFIG") {
+            if !path.trim().is_empty() {
+                return PathBuf::from(path);
+            }
+        }
+        config_dir().join("config.toml")
+    }
+
+    /// Load the config from the default path (or the path in `MIMIR_CONFIG`).
+    pub fn load() -> Result<Self, ConfigError> {
+        Self::load_from(&Self::default_config_path())
+    }
+
+    /// Load config from a specific path; a missing file yields defaults.
+    pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
+        let mut config = if path.exists() {
+            let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            toml::from_str::<Config>(&text).map_err(|source| ConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?
+        } else {
+            Self::default()
+        };
+        config.apply_env_overrides();
+        Ok(config)
+    }
+
+    /// Apply environment overrides (safe: reads only).
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(v) = std::env::var("MIMIR_HINDSIGHT_URL") {
+            if !v.trim().is_empty() {
+                self.memory.hindsight_url = v;
+            }
+        }
+        if let Ok(v) = std::env::var("MIMIR_BANK") {
+            if !v.trim().is_empty() {
+                self.memory.bank = v;
+            }
+        }
+        if let Ok(v) = std::env::var("MIMIR_LLM_BASE_URL") {
+            if !v.trim().is_empty() {
+                self.llm.base_url = v;
+            }
+        }
+        if let Ok(v) = std::env::var("MIMIR_LLM_MODEL") {
+            if !v.trim().is_empty() {
+                self.llm.model = v;
+            }
+        }
+        if let Ok(v) = std::env::var("MIMIR_DATA_DIR") {
+            if !v.trim().is_empty() {
+                self.paths.data_dir = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("MIMIR_RULES_DIR") {
+            if !v.trim().is_empty() {
+                self.paths.rules_dir = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("MIMIR_WEBHOOK_SECRET") {
+            if !v.trim().is_empty() {
+                self.daemon.webhook_secret = Some(v);
+            }
+        }
+    }
+
+    /// Data directory: override, else `$XDG_DATA_HOME/mimir` (or the platform
+    /// data dir), falling back to `./data`.
+    pub fn data_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.paths.data_dir {
+            return dir.clone();
+        }
+        dirs::data_dir()
+            .map(|d| d.join("mimir"))
+            .unwrap_or_else(|| PathBuf::from("data"))
+    }
+
+    /// Rules directory: override, else `<config_dir>/rules`.
+    pub fn rules_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.paths.rules_dir {
+            return dir.clone();
+        }
+        config_dir().join("rules")
+    }
+
+    /// Path to the operational SQLite ledger.
+    pub fn ledger_path(&self) -> PathBuf {
+        self.data_dir().join("ledger.sqlite")
+    }
+
+    /// Path to the daemon log file.
+    pub fn log_path(&self) -> PathBuf {
+        self.data_dir().join("mimir.log")
+    }
+
+    /// Path to the daemon pid file.
+    pub fn pid_path(&self) -> PathBuf {
+        self.data_dir().join("mimir.pid")
+    }
+
+    /// Build the `mimir-memory` Hindsight configuration from this config.
+    pub fn hindsight_config(&self) -> mimir_memory::HindsightConfig {
+        mimir_memory::HindsightConfig {
+            base_url: self.memory.hindsight_url.clone(),
+            bank: self.memory.bank.clone(),
+            api_key: self.memory.api_key.clone(),
+            timeout_secs: self.memory.timeout_secs,
+        }
+    }
+}
+
+/// The config directory (`$XDG_CONFIG_HOME/mimir` or the platform config dir).
+pub fn config_dir() -> PathBuf {
+    dirs::config_dir()
+        .map(|d| d.join("mimir"))
+        .unwrap_or_else(|| PathBuf::from(".mimir"))
+}
+
+/// A commented default config template written by `mimir init`.
+pub fn example_config_toml() -> &'static str {
+    r#"# Mimir configuration
+[llm]
+base_url = "https://api.openai.com/v1"
+api_key = ""
+model = "gpt-4o-mini"
+max_tokens = 1024
+timeout_secs = 120
+
+[memory]
+# Hindsight (the single personal bank Mimir shares with other agents)
+hindsight_url = "http://127.0.0.1:8888"
+bank = "devansh"
+timeout_secs = 120
+
+[agent]
+max_rounds = 6
+max_seconds = 120
+
+[daemon]
+listen = "127.0.0.1:7777"
+calendar_lookahead_hours = 24
+scheduler_interval_secs = 20
+# "system" (OS notifications) or "log" (headless)
+notifications = "system"
+# webhook_secret = "set-a-secret-and-register-it-with-hindsight"
+
+[paths]
+# data_dir = "~/.local/share/mimir"
+# rules_dir = "~/.config/mimir/rules"
+"#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_sensible() {
+        let cfg = Config::default();
+        assert_eq!(cfg.memory.bank, "devansh");
+        assert_eq!(cfg.daemon.listen, "127.0.0.1:7777");
+        assert_eq!(cfg.agent.max_rounds, 6);
+    }
+
+    #[test]
+    fn missing_file_yields_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load_from(&dir.path().join("missing.toml")).unwrap();
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn partial_file_keeps_other_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[memory]\nbank = \"someone\"\n[daemon]\nlisten = \"127.0.0.1:9000\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load_from(&path).unwrap();
+        assert_eq!(cfg.memory.bank, "someone");
+        assert_eq!(cfg.memory.hindsight_url, "http://127.0.0.1:8888");
+        assert_eq!(cfg.daemon.listen, "127.0.0.1:9000");
+    }
+
+    #[test]
+    fn invalid_toml_is_a_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[memory\nbank = ").unwrap();
+        assert!(matches!(
+            Config::load_from(&path),
+            Err(ConfigError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let cfg: Config = toml::from_str(example_config_toml()).unwrap();
+        assert_eq!(cfg.memory.bank, "devansh");
+        assert_eq!(cfg.daemon.listen, "127.0.0.1:7777");
+    }
+
+    #[test]
+    fn path_overrides_are_honoured() {
+        let mut cfg = Config::default();
+        cfg.paths.data_dir = Some(PathBuf::from("/tmp/mimir-data"));
+        cfg.paths.rules_dir = Some(PathBuf::from("/tmp/mimir-rules"));
+        assert_eq!(
+            cfg.ledger_path(),
+            PathBuf::from("/tmp/mimir-data/ledger.sqlite")
+        );
+        assert_eq!(cfg.rules_dir(), PathBuf::from("/tmp/mimir-rules"));
+    }
+}

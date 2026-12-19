@@ -1,0 +1,97 @@
+# Mimir — user guide
+
+Mimir is a small assistant that lives on your machine. It remembers through Hindsight and acts on what it knows: it watches for moments worth noticing, decides whether to bother you, and if you've allowed it, speaks up — or asks first.
+
+## The two halves
+
+**Remembering** is Hindsight's job. Mimir uses one personal memory bank (the same bank your other local agents can write to). Mimir adds two things to the bank carefully:
+
+- Every document it writes has a stable id, so re-importing your calendar doesn't create duplicates.
+- Facts are plain prose about your life; internal details (ids, rule names) never go into the fact text, so the bank stays clean.
+
+**Acting** is Mimir's job. Three things wake it up:
+
+1. The calendar scheduler noticing an event is coming up.
+2. A connector finishing an import.
+3. Hindsight telling Mimir that memory changed (via a webhook).
+
+Each wake-up is checked against your rules. A matching rule gathers evidence from memory (and optionally a precomputed preference profile), gets a deterministic score, and policy decides what happens next.
+
+## First run
+
+```bash
+mimir init
+```
+
+This writes a config file and one example rule. Open the config and set your LLM (`base_url`, `api_key`, `model`). Confirm the Hindsight URL and bank.
+
+With Hindsight running:
+
+```bash
+mimir start
+mimir status
+```
+
+The daemon stays in the background. Its log is `<data_dir>/mimir.log`.
+
+## A journey: the upcoming flight
+
+Import a calendar file:
+
+```bash
+mimir calendar import trip.ics
+```
+
+For every event in the file Mimir keeps two things: a memory document (what the event is, where, who, when) and a small typed record so the scheduler can notice the event approaching.
+
+When a flight starts within 24 hours, the example rule `flight.prep` wakes up:
+
+1. It recalls what memory knows about the flight and your travel preferences, and reads the `preferences` mental model if one exists.
+2. It scores the opportunity (closer flight → higher urgency, more evidence → higher score).
+3. Policy says **suggest**, so Mimir runs a short, bounded agent to draft a brief. The agent can search memory, check the weather at your destination, and look at the clock — nothing else.
+4. The draft waits in your inbox:
+
+```bash
+mimir inbox
+mimir approve <id>
+```
+
+Approving delivers the notification and records that you accepted it. Rejecting records that you didn't. Both records land back in memory as plain sentences, so Hindsight's consolidation can learn what you actually want over time. `mimir decisions` shows exactly why each suggestion happened: rule, score, reason, and the memories that were used.
+
+## Talking to Mimir directly
+
+The same memory and tools are available on demand:
+
+```bash
+mimir run "What do I know about my trip to Wellington?"
+mimir chat
+```
+
+`mimir run` and `mimir chat` don't need the daemon. Use `mimir memory recall/reflect/remember` to search or write memory directly.
+
+## Writing your own rule
+
+Drop a `.toml` file into your rules directory and restart the daemon. A rule names when it fires (`event_upcoming` or `memory_changed`), what evidence to gather, how cautious to be (`suggest` asks you first, `notify` acts immediately, `ignore` mutes it), and what to do (a fixed notification or an agent run). See `docs/rules.md` for every field.
+
+Two good habits:
+
+- Start with `mode = "suggest"`. Promote to `notify` once you trust it.
+- Set a `cooldown` and, for `notify`, `quiet_hours` (e.g. `"22:00-07:00"`).
+
+## Memory hygiene
+
+Because one bank is shared, Mimir is strict about what it writes: prose that reads like a sentence about you or your world goes into the fact content; ids, rule names and event types go into metadata. If you write memory yourself with `mimir memory remember`, write it the same way.
+
+## Privacy and safety
+
+- Everything runs locally: the daemon listens on `127.0.0.1`, memory stays in your Hindsight instance, and the LLM is whichever OpenAI-compatible provider you configure.
+- Approvals exist for anything consequential: `suggest` rules never act until you say yes.
+- If you expose the daemon beyond loopback (you shouldn't need to), set `daemon.webhook_secret`, register the same secret with Hindsight, and put your own network controls in front of the API.
+- On a headless machine, set `daemon.notifications = "log"` so notifications go to the daemon log instead of trying to show desktop alerts.
+
+## Troubleshooting
+
+- **`mimir status` says the daemon is not running.** Check `<data_dir>/mimir.log`; make sure Hindsight is up (`curl http://127.0.0.1:8888/health`).
+- **A suggestion never appears.** Confirm the rule file loads (`mimir rules list`), the event is within the look-ahead window (`mimir events`), and look at `mimir decisions` — a matching rule that ignored or skipped always leaves a record explaining why.
+- **`mimir calendar import` fails.** If Hindsight is unreachable the import stops before storing anything, so you can safely retry once it is back.
+- **Recall is slow.** Hindsight's reranker dominates recall latency. The daemon is asynchronous so this mostly affects the first suggestion after a trigger; precomputed mental models keep the harness's standing context fast.

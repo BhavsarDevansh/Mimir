@@ -1,0 +1,894 @@
+//! The agency engine: turns a trigger into decisions, suggestions, and
+//! outcomes.
+//!
+//! For each enabled rule that matches a trigger the engine gathers evidence
+//! from memory, scores the opportunity deterministically, applies policy, and
+//! then either queues a suggestion (the inbox), notifies automatically, or
+//! records why it did nothing. Every decision is persisted with its evidence
+//! ids; approval/rejection is retained back into memory as feedback.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use mimir_memory::{Evidence, Memory, MentalModel, RecallQuery};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::actions::{AgentRunRequest, AgentRunner, DeliverAction, Notifier};
+use crate::clock::Clock;
+use crate::error::AgencyError;
+use crate::feedback::{approval_feedback_doc, delivered_feedback_doc};
+use crate::ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger};
+use crate::policy::{self, PolicyDecision};
+use crate::rule::{Rule, RuleAction, RuleSet, render_template, template_vars};
+use crate::scoring::{self, Score};
+use crate::trigger::Trigger;
+
+/// The outcome of evaluating one rule against one trigger.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DecisionOutcome {
+    /// Policy said do nothing.
+    Ignored {
+        /// Why.
+        reason: String,
+    },
+    /// The rule is still in cooldown.
+    SkippedCooldown,
+    /// A suggestion was queued in the inbox.
+    Suggested {
+        /// The queued approval id.
+        approval_id: String,
+        /// Why it was queued.
+        reason: String,
+    },
+    /// The notification was delivered automatically.
+    Notified {
+        /// Notification title.
+        title: String,
+    },
+    /// Something failed; the reason is recorded.
+    Failed {
+        /// What failed and why.
+        reason: String,
+    },
+}
+
+impl DecisionOutcome {
+    /// Wire/storage value.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Ignored { .. } => "ignored",
+            Self::SkippedCooldown => "skipped_cooldown",
+            Self::Suggested { .. } => "suggested",
+            Self::Notified { .. } => "notified",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
+    /// Human-readable reason stored alongside the outcome.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Ignored { reason } => reason.clone(),
+            Self::SkippedCooldown => "rule is in cooldown".to_string(),
+            Self::Suggested {
+                approval_id,
+                reason,
+            } => {
+                format!("{reason}; approval {approval_id}")
+            }
+            Self::Notified { title } => format!("auto-notified: {title}"),
+            Self::Failed { reason } => reason.clone(),
+        }
+    }
+}
+
+/// The engine wiring: memory, ledger, rules, the agent runner, the notifier,
+/// and the clock.
+pub struct AgencyEngine {
+    memory: Arc<dyn Memory>,
+    ledger: Ledger,
+    rules: RuleSet,
+    agent: Arc<dyn AgentRunner>,
+    notifier: Arc<dyn Notifier>,
+    clock: Arc<dyn Clock>,
+}
+
+impl AgencyEngine {
+    /// Build an engine from its parts.
+    pub fn new(
+        memory: Arc<dyn Memory>,
+        ledger: Ledger,
+        rules: RuleSet,
+        agent: Arc<dyn AgentRunner>,
+        notifier: Arc<dyn Notifier>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            memory,
+            ledger,
+            rules,
+            agent,
+            notifier,
+            clock,
+        }
+    }
+
+    /// The operational ledger.
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// The loaded rule set.
+    pub fn rules(&self) -> &RuleSet {
+        &self.rules
+    }
+
+    /// The memory backend.
+    pub fn memory(&self) -> &Arc<dyn Memory> {
+        &self.memory
+    }
+
+    /// Insert a trigger into the dedupe ledger. Returns `true` when new.
+    pub async fn submit_trigger(&self, trigger: &Trigger) -> Result<bool, AgencyError> {
+        self.ledger.insert_trigger(trigger, self.clock.now()).await
+    }
+
+    /// Process a trigger through every matching rule.
+    ///
+    /// Records a decision per matching rule and marks the trigger processed.
+    /// Individual rule failures become `failed` decisions rather than aborting
+    /// the other rules.
+    pub async fn process_trigger(
+        &self,
+        trigger: &Trigger,
+    ) -> Result<Vec<DecisionRecord>, AgencyError> {
+        let now = self.clock.now();
+        let matching: Vec<&Rule> = self.rules.matching(trigger, now);
+        let mut records = Vec::with_capacity(matching.len());
+        for rule in matching {
+            let record = self.evaluate_rule(rule, trigger, now).await?;
+            self.ledger.record_decision(&record).await?;
+            info!(
+                rule = %record.rule_name,
+                outcome = %record.outcome,
+                score = record.score,
+                "decision recorded"
+            );
+            records.push(record);
+        }
+        self.ledger.mark_trigger_processed(&trigger.id, now).await?;
+        Ok(records)
+    }
+
+    async fn evaluate_rule(
+        &self,
+        rule: &Rule,
+        trigger: &Trigger,
+        now: DateTime<Utc>,
+    ) -> Result<DecisionRecord, AgencyError> {
+        let decision_id = Uuid::new_v4().to_string();
+        let last_fired = self.ledger.rule_last_fired(&rule.name).await?;
+        let cooldown = rule.cooldown_duration();
+        if policy::in_cooldown(last_fired, now, cooldown) {
+            return Ok(decision_record(
+                decision_id,
+                rule,
+                trigger,
+                now,
+                0.0,
+                DecisionOutcome::SkippedCooldown,
+                Vec::new(),
+            ));
+        }
+
+        let (evidence, mental_model) = match self.gather_evidence(rule, trigger, now).await {
+            Ok(gathered) => gathered,
+            Err(e) => {
+                let outcome = DecisionOutcome::Failed {
+                    reason: format!("evidence gathering failed: {e}"),
+                };
+                return Ok(decision_record(
+                    decision_id,
+                    rule,
+                    trigger,
+                    now,
+                    0.0,
+                    outcome,
+                    Vec::new(),
+                ));
+            }
+        };
+
+        let score = scoring::score(trigger, now, evidence.len(), mental_model.is_some());
+        let local_time = self.clock.local_time();
+        let policy_decision = policy::decide(rule, &score, local_time, last_fired, now, cooldown);
+
+        let outcome = match policy_decision {
+            PolicyDecision::SkipCooldown => DecisionOutcome::SkippedCooldown,
+            PolicyDecision::Ignore { reason } => DecisionOutcome::Ignored { reason },
+            PolicyDecision::Suggest { reason } => {
+                match self
+                    .draft(rule, trigger, &evidence, mental_model.as_ref())
+                    .await
+                {
+                    Ok((title, body)) => {
+                        let approval = self
+                            .queue_suggestion(
+                                &decision_id,
+                                rule,
+                                trigger,
+                                title,
+                                body,
+                                &evidence,
+                                now,
+                            )
+                            .await?;
+                        self.ledger.touch_rule_fired(&rule.name, now).await?;
+                        DecisionOutcome::Suggested {
+                            approval_id: approval.id,
+                            reason,
+                        }
+                    }
+                    Err(e) => DecisionOutcome::Failed {
+                        reason: format!("drafting suggestion failed: {e}"),
+                    },
+                }
+            }
+            PolicyDecision::Notify => {
+                match self
+                    .draft(rule, trigger, &evidence, mental_model.as_ref())
+                    .await
+                {
+                    Ok((title, body)) => match self.notifier.notify(&title, &body).await {
+                        Ok(()) => {
+                            let doc =
+                                delivered_feedback_doc(&rule.name, &trigger.id, &title, &body, now);
+                            if let Err(e) = self.memory.retain(doc).await {
+                                warn!(error = %e, "failed to retain delivered-notification feedback");
+                            }
+                            self.ledger.touch_rule_fired(&rule.name, now).await?;
+                            DecisionOutcome::Notified { title }
+                        }
+                        Err(e) => DecisionOutcome::Failed {
+                            reason: format!("notification failed: {e}"),
+                        },
+                    },
+                    Err(e) => DecisionOutcome::Failed {
+                        reason: format!("drafting notification failed: {e}"),
+                    },
+                }
+            }
+        };
+
+        Ok(decision_record(
+            decision_id,
+            rule,
+            trigger,
+            now,
+            score.total,
+            outcome,
+            evidence,
+        ))
+    }
+
+    async fn gather_evidence(
+        &self,
+        rule: &Rule,
+        trigger: &Trigger,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<Evidence>, Option<MentalModel>), AgencyError> {
+        let Some(evidence_cfg) = &rule.evidence else {
+            return Ok((Vec::new(), None));
+        };
+        let vars = template_vars(trigger, &rule.name);
+        let mut evidence = Vec::new();
+        if evidence_cfg.recall_query.is_some() || !evidence_cfg.recall_tags.is_empty() {
+            let query_text = match &evidence_cfg.recall_query {
+                Some(template) => render_template(template, &vars),
+                None => trigger.summary(),
+            };
+            let mut recall = RecallQuery::new(query_text)
+                .with_tags(evidence_cfg.recall_tags.clone())
+                .with_max_tokens(evidence_cfg.max_tokens.unwrap_or(1000));
+            recall.query_timestamp = Some(now);
+            evidence = self.memory.recall(recall).await?;
+        }
+        let mental_model = match &evidence_cfg.mental_model {
+            Some(id) => self.memory.mental_model(id).await?,
+            None => None,
+        };
+        Ok((evidence, mental_model))
+    }
+
+    async fn draft(
+        &self,
+        rule: &Rule,
+        trigger: &Trigger,
+        evidence: &[Evidence],
+        mental_model: Option<&MentalModel>,
+    ) -> Result<(String, String), AgencyError> {
+        let vars = template_vars(trigger, &rule.name);
+        match &rule.action {
+            RuleAction::AgentRun {
+                goal,
+                tools,
+                max_turns,
+                max_seconds,
+                notify_title,
+            } => {
+                let rendered_goal = render_template(goal, &vars);
+                let title = match notify_title {
+                    Some(template) => render_template(template, &vars),
+                    None => title_from_goal(&rendered_goal),
+                };
+                let request = AgentRunRequest {
+                    rule_name: rule.name.clone(),
+                    goal: rendered_goal,
+                    trigger: trigger.clone(),
+                    evidence: evidence.to_vec(),
+                    mental_model: mental_model.cloned(),
+                    tools: tools.clone(),
+                    max_turns: *max_turns,
+                    max_seconds: *max_seconds,
+                };
+                let output = self.agent.run(request).await?;
+                let body = output.text.trim().to_string();
+                if body.is_empty() {
+                    return Err(AgencyError::Agent("agent returned an empty answer".into()));
+                }
+                Ok((title, body))
+            }
+            RuleAction::Notify { title, body } => {
+                Ok((render_template(title, &vars), render_template(body, &vars)))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn queue_suggestion(
+        &self,
+        decision_id: &str,
+        rule: &Rule,
+        trigger: &Trigger,
+        title: String,
+        body: String,
+        evidence: &[Evidence],
+        now: DateTime<Utc>,
+    ) -> Result<Approval, AgencyError> {
+        let approval = Approval {
+            id: Uuid::new_v4().to_string(),
+            decision_id: decision_id.to_string(),
+            rule_name: rule.name.clone(),
+            trigger_id: trigger.id.clone(),
+            title: title.clone(),
+            body: body.clone(),
+            status: ApprovalStatus::Pending,
+            deliver: DeliverAction::Notify { title, body },
+            evidence: evidence.to_vec(),
+            created_at: now,
+            decided_at: None,
+        };
+        self.ledger.create_approval(&approval).await?;
+        Ok(approval)
+    }
+
+    /// The user's pending inbox.
+    pub async fn pending_approvals(&self) -> Result<Vec<Approval>, AgencyError> {
+        self.ledger.pending_approvals().await
+    }
+
+    /// Approve a pending suggestion: deliver it, record the decision, and
+    /// retain the acceptance as feedback.
+    pub async fn approve(&self, approval_id: &str) -> Result<Approval, AgencyError> {
+        let Some(mut approval) = self.ledger.approval(approval_id).await? else {
+            return Err(AgencyError::NotFound(format!("approval `{approval_id}`")));
+        };
+        if approval.status != ApprovalStatus::Pending {
+            return Err(AgencyError::InvalidState(format!(
+                "approval `{approval_id}` is {} (not pending)",
+                approval.status.as_str()
+            )));
+        }
+        let now = self.clock.now();
+        let deliver_result = match &approval.deliver {
+            DeliverAction::Notify { title, body } => self.notifier.notify(title, body).await,
+        };
+        if let Err(e) = deliver_result {
+            self.ledger
+                .set_approval_status(approval_id, ApprovalStatus::Failed, Some(now))
+                .await?;
+            return Err(e);
+        }
+        self.ledger
+            .set_approval_status(approval_id, ApprovalStatus::Executed, Some(now))
+            .await?;
+        let doc = approval_feedback_doc(&approval, true, now);
+        if let Err(e) = self.memory.retain(doc).await {
+            warn!(error = %e, "failed to retain approval feedback");
+        }
+        approval.status = ApprovalStatus::Executed;
+        approval.decided_at = Some(now);
+        Ok(approval)
+    }
+
+    /// Reject a pending suggestion and retain the rejection as feedback.
+    pub async fn reject(&self, approval_id: &str) -> Result<Approval, AgencyError> {
+        let Some(mut approval) = self.ledger.approval(approval_id).await? else {
+            return Err(AgencyError::NotFound(format!("approval `{approval_id}`")));
+        };
+        if approval.status != ApprovalStatus::Pending {
+            return Err(AgencyError::InvalidState(format!(
+                "approval `{approval_id}` is {} (not pending)",
+                approval.status.as_str()
+            )));
+        }
+        let now = self.clock.now();
+        self.ledger
+            .set_approval_status(approval_id, ApprovalStatus::Rejected, Some(now))
+            .await?;
+        let doc = approval_feedback_doc(&approval, false, now);
+        if let Err(e) = self.memory.retain(doc).await {
+            warn!(error = %e, "failed to retain rejection feedback");
+        }
+        approval.status = ApprovalStatus::Rejected;
+        approval.decided_at = Some(now);
+        Ok(approval)
+    }
+}
+
+fn decision_record(
+    id: String,
+    rule: &Rule,
+    trigger: &Trigger,
+    now: DateTime<Utc>,
+    score: f64,
+    outcome: DecisionOutcome,
+    evidence: Vec<Evidence>,
+) -> DecisionRecord {
+    DecisionRecord {
+        id,
+        trigger_id: trigger.id.clone(),
+        rule_name: rule.name.clone(),
+        rule_version: rule.version,
+        score,
+        outcome: outcome.kind().to_string(),
+        reason: outcome.reason(),
+        evidence,
+        created_at: now,
+    }
+}
+
+fn title_from_goal(goal: &str) -> String {
+    let first_line = goal.lines().next().unwrap_or(goal).trim();
+    let truncated: String = first_line.chars().take(80).collect();
+    if first_line.chars().count() > 80 {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+/// Compute the deterministic score for a trigger with no evidence (exposed
+/// for callers that want to preview).
+pub fn preview_score(trigger: &Trigger, now: DateTime<Utc>) -> Score {
+    scoring::score(trigger, now, 0, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::AgentRunner;
+    use crate::actions::{AgentRunOutput, RecordingNotifier};
+    use crate::clock::FixedClock;
+    use crate::ledger::Ledger;
+    use crate::rule::RuleSet;
+    use crate::trigger::{EventUpcoming, TriggerKind, TriggerPayload};
+    use async_trait::async_trait;
+    use mimir_memory::FakeMemory;
+    use mimir_memory::RetainDoc;
+    use std::sync::Mutex;
+
+    struct FakeAgent {
+        answer: String,
+        requests: Mutex<Vec<AgentRunRequest>>,
+        fail: bool,
+    }
+
+    impl FakeAgent {
+        fn new(answer: &str) -> Self {
+            Self {
+                answer: answer.to_string(),
+                requests: Mutex::new(Vec::new()),
+                fail: false,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                answer: String::new(),
+                requests: Mutex::new(Vec::new()),
+                fail: true,
+            }
+        }
+
+        fn requests(&self) -> Vec<AgentRunRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl AgentRunner for FakeAgent {
+        async fn run(&self, request: AgentRunRequest) -> Result<AgentRunOutput, AgencyError> {
+            self.requests.lock().unwrap().push(request);
+            if self.fail {
+                return Err(AgencyError::Agent("boom".into()));
+            }
+            Ok(AgentRunOutput {
+                text: self.answer.clone(),
+                tool_calls: 2,
+            })
+        }
+    }
+
+    const FLIGHT_RULE: &str = r#"
+name = "flight.prep"
+version = 3
+cooldown = "12h"
+
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+within = "24h"
+
+[evidence]
+recall_query = "What do I know about {{title}} and travel preferences?"
+recall_tags = ["dom:travel"]
+mental_model = "preferences"
+
+[policy]
+mode = "suggest"
+
+[action]
+type = "agent_run"
+goal = "Prepare a brief for {{title}} on {{date}} at {{time}} from {{location}}."
+tools = ["memory_recall", "get_weather"]
+notify_title = "Upcoming flight: {{title}}"
+"#;
+
+    const AUTO_RULE: &str = r#"
+name = "flight.auto"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+[policy]
+mode = "notify"
+[action]
+type = "notify"
+title = "Flight soon: {{title}}"
+body = "Starts {{time}} from {{location}}."
+"#;
+
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn flight_trigger(hours_from_now: i64) -> Trigger {
+        Trigger::new(
+            TriggerKind::Connector,
+            format!("event.upcoming:calendar:default:uid-1:{hours_from_now}"),
+            now(),
+            vec![
+                "src:calendar".into(),
+                "dom:travel".into(),
+                "kind:flight".into(),
+            ],
+            TriggerPayload::EventUpcoming(EventUpcoming {
+                event_id: "calendar:default:uid-1".into(),
+                title: "Flight NZ123".into(),
+                starts_at: now() + chrono::Duration::hours(hours_from_now),
+                ends_at: None,
+                location: Some("Auckland Airport".into()),
+                event_kind: "flight".into(),
+                attendees: vec!["Alice".into()],
+                document_id: Some("mimir:calendar:default:uid-1".into()),
+            }),
+        )
+    }
+
+    struct Fixture {
+        engine: AgencyEngine,
+        memory: Arc<FakeMemory>,
+        notifier: Arc<RecordingNotifier>,
+        agent: Arc<FakeAgent>,
+    }
+
+    async fn fixture(rules: &[&str], agent: FakeAgent) -> Fixture {
+        let memory = Arc::new(FakeMemory::new());
+        memory
+            .retain(
+                RetainDoc::new("mimir:test:travel-prefs")
+                    .tag("dom:travel")
+                    .text("User prefers aisle seats on flights and arrives early at airports"),
+            )
+            .await
+            .unwrap();
+        memory.insert_mental_model(MentalModel {
+            id: "preferences".into(),
+            name: "Preferences".into(),
+            content: Some("Prefers concise briefs.".into()),
+            last_refreshed_at: None,
+        });
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let parsed: Vec<Rule> = rules
+            .iter()
+            .map(|r| RuleSet::parse_rule(r).unwrap())
+            .collect();
+        let rule_set = RuleSet::new(parsed).unwrap();
+        let notifier = Arc::new(RecordingNotifier::new());
+        let agent = Arc::new(agent);
+        let engine = AgencyEngine::new(
+            memory.clone(),
+            ledger,
+            rule_set,
+            agent.clone(),
+            notifier.clone(),
+            Arc::new(FixedClock::utc(now())),
+        );
+        Fixture {
+            engine,
+            memory,
+            notifier,
+            agent,
+        }
+    }
+
+    #[tokio::test]
+    async fn suggest_rule_queues_an_approval_with_evidence_and_agent_brief() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Bring a raincoat.")).await;
+        let trigger = flight_trigger(5);
+        assert!(fx.engine.submit_trigger(&trigger).await.unwrap());
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.outcome, "suggested");
+        assert_eq!(record.rule_name, "flight.prep");
+        assert_eq!(record.rule_version, 3);
+        assert!(record.score > 0.5);
+        assert_eq!(
+            record.reason,
+            format!(
+                "policy mode suggest (score {:.2}); approval {}",
+                record.score,
+                record.reason.split("approval ").nth(1).unwrap()
+            )
+        );
+        assert!(!record.evidence.is_empty(), "evidence should be recorded");
+
+        let pending = fx.engine.pending_approvals().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        let approval = &pending[0];
+        assert_eq!(approval.title, "Upcoming flight: Flight NZ123");
+        assert_eq!(approval.body, "Bring a raincoat.");
+
+        let requests = fx.agent.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].goal.contains("Flight NZ123"));
+        assert!(requests[0].goal.contains("Auckland Airport"));
+        assert!(!requests[0].evidence.is_empty());
+        assert_eq!(
+            requests[0].mental_model.as_ref().map(|m| m.id.as_str()),
+            Some("preferences")
+        );
+        assert_eq!(requests[0].tools, vec!["memory_recall", "get_weather"]);
+        assert!(
+            fx.notifier.sent().is_empty(),
+            "suggestions are not delivered until approved"
+        );
+    }
+
+    #[tokio::test]
+    async fn approving_delivers_and_retains_acceptance_feedback() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Bring a raincoat.")).await;
+        let trigger = flight_trigger(5);
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        fx.engine.process_trigger(&trigger).await.unwrap();
+        let approval = fx.engine.pending_approvals().await.unwrap().remove(0);
+
+        let decided = fx.engine.approve(&approval.id).await.unwrap();
+        assert_eq!(decided.status, ApprovalStatus::Executed);
+        assert_eq!(
+            fx.notifier.sent(),
+            vec![(
+                "Upcoming flight: Flight NZ123".to_string(),
+                "Bring a raincoat.".to_string()
+            )]
+        );
+        assert!(fx.engine.pending_approvals().await.unwrap().is_empty());
+
+        let feedback_id = format!("mimir:feedback:{}", approval.id);
+        let (tags, content) = fx.memory.document(&feedback_id).unwrap();
+        assert!(tags.contains(&"outcome:accepted".to_string()));
+        assert!(tags.contains(&"rule:flight-prep".to_string()));
+        assert!(content[0].contains("approved"));
+    }
+
+    #[tokio::test]
+    async fn rejecting_retains_rejection_feedback_and_delivers_nothing() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Bring a raincoat.")).await;
+        let trigger = flight_trigger(5);
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        fx.engine.process_trigger(&trigger).await.unwrap();
+        let approval = fx.engine.pending_approvals().await.unwrap().remove(0);
+
+        let decided = fx.engine.reject(&approval.id).await.unwrap();
+        assert_eq!(decided.status, ApprovalStatus::Rejected);
+        assert!(fx.notifier.sent().is_empty());
+        let feedback_id = format!("mimir:feedback:{}", approval.id);
+        let (tags, content) = fx.memory.document(&feedback_id).unwrap();
+        assert!(tags.contains(&"outcome:rejected".to_string()));
+        assert!(content[0].contains("rejected"));
+        assert!(matches!(
+            fx.engine.approve(&approval.id).await,
+            Err(AgencyError::InvalidState(_))
+        ));
+        assert!(matches!(
+            fx.engine.approve("does-not-exist").await,
+            Err(AgencyError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cooldown_skips_the_second_trigger() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Brief.")).await;
+        let first = flight_trigger(5);
+        let second = flight_trigger(4);
+        fx.engine.submit_trigger(&first).await.unwrap();
+        fx.engine.process_trigger(&first).await.unwrap();
+        fx.engine.submit_trigger(&second).await.unwrap();
+        let records = fx.engine.process_trigger(&second).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, "skipped_cooldown");
+        assert_eq!(fx.agent.requests().len(), 1);
+        assert_eq!(
+            fx.engine
+                .ledger()
+                .rule_fire_count("flight.prep")
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_notify_rule_delivers_and_retains_feedback() {
+        let fx = fixture(&[AUTO_RULE], FakeAgent::new("unused")).await;
+        let trigger = flight_trigger(3);
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "notified");
+        let sent = fx.notifier.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "Flight soon: Flight NZ123");
+        assert!(sent[0].1.contains("Auckland Airport"));
+
+        let feedback_id = format!("mimir:feedback:auto-{}", trigger.id);
+        let (tags, _) = fx.memory.document(&feedback_id).unwrap();
+        assert!(tags.contains(&"outcome:delivered".to_string()));
+    }
+
+    #[tokio::test]
+    async fn agent_failure_is_recorded_as_a_failed_decision() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::failing()).await;
+        let trigger = flight_trigger(5);
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "failed");
+        assert!(records[0].reason.contains("boom"));
+        assert!(fx.engine.pending_approvals().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_matching_rule_produces_no_decisions() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("x")).await;
+        let mut trigger = flight_trigger(5);
+        trigger.payload = TriggerPayload::EventUpcoming(EventUpcoming {
+            event_id: "calendar:default:uid-2".into(),
+            title: "Dentist".into(),
+            starts_at: now() + chrono::Duration::hours(5),
+            ends_at: None,
+            location: None,
+            event_kind: "appointment".into(),
+            attendees: vec![],
+            document_id: None,
+        });
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert!(records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn quiet_hours_downgrade_to_suggestion() {
+        let rule = FLIGHT_RULE.replace(
+            "mode = \"suggest\"",
+            "mode = \"notify\"\nquiet_hours = \"22:00-07:00\"",
+        );
+        let memory = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let rules = RuleSet::new(vec![RuleSet::parse_rule(&rule).unwrap()]).unwrap();
+        let notifier = Arc::new(RecordingNotifier::new());
+        // 23:00 UTC local time, inside quiet hours.
+        let clock = FixedClock::new(
+            DateTime::parse_from_rfc3339("2026-12-19T23:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            0,
+        );
+        let engine = AgencyEngine::new(
+            memory,
+            ledger,
+            rules,
+            Arc::new(FakeAgent::new("Brief.")),
+            notifier.clone(),
+            Arc::new(clock),
+        );
+        let trigger = Trigger::new(
+            TriggerKind::Connector,
+            "k-quiet",
+            clock.now(),
+            vec![],
+            TriggerPayload::EventUpcoming(EventUpcoming {
+                event_id: "e".into(),
+                title: "Flight NZ123".into(),
+                starts_at: clock.now() + chrono::Duration::hours(5),
+                ends_at: None,
+                location: None,
+                event_kind: "flight".into(),
+                attendees: vec![],
+                document_id: None,
+            }),
+        );
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "suggested");
+        assert!(records[0].reason.contains("quiet hours"));
+        assert!(notifier.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn score_below_min_score_is_ignored() {
+        let rule =
+            FLIGHT_RULE.replace("mode = \"suggest\"", "mode = \"suggest\"\nmin_score = 0.99");
+        let fx = fixture(&[&rule], FakeAgent::new("Brief.")).await;
+        let trigger = flight_trigger(5);
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "ignored");
+        assert!(records[0].reason.contains("min_score"));
+    }
+
+    #[tokio::test]
+    async fn policy_mode_ignore_records_ignored() {
+        let rule = FLIGHT_RULE.replace("mode = \"suggest\"", "mode = \"ignore\"");
+        let fx = fixture(&[&rule], FakeAgent::new("Brief.")).await;
+        let trigger = flight_trigger(5);
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "ignored");
+    }
+
+    #[tokio::test]
+    async fn decision_log_persists_and_reads_back() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Brief.")).await;
+        let trigger = flight_trigger(5);
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        fx.engine.process_trigger(&trigger).await.unwrap();
+        let decisions = fx.engine.ledger().decisions(10).await.unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].outcome, "suggested");
+        assert!(!decisions[0].evidence.is_empty());
+    }
+}

@@ -1,291 +1,859 @@
-use crate::cli::{SkillCommands, ToolCommands};
-use mimir_core::paths;
-use mimir_core::skills::{Skill, SkillRegistry, SkillSource, SkillsPermissionsConfig};
-use mimir_core::tools::{ToolPermission, ToolRegistry, ToolSource, ToolsConfig};
+//! CLI command implementations.
 
-pub use crate::cli_util::exit_with_error;
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
-fn skills_dir() -> std::path::PathBuf {
-    paths::skills_dir()
-        .unwrap_or_else(|e| exit_with_error(format!("failed to resolve skills directory: {e}")))
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use mimir_agency::{Approval, CalendarEvent, DecisionRecord, Rule, RuleSet, Trigger};
+use mimir_core::config::{Config, example_config_toml};
+use mimir_core::harness::{DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig, HarnessRequest};
+use mimir_core::llm::LlmClient;
+use mimir_core::tools::builtins::default_registry;
+use mimir_memory::conventions::{document_id, tag};
+use mimir_memory::{HindsightMemory, Memory, RecallQuery, ReflectQuery, RetainDoc, RetainItem};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::calendar_import::{events_from_ical, split_cancelled};
+use crate::cli::{CalendarCommand, Cli, Commands, MemoryCommand, RulesCommand};
+use crate::client::DaemonClient;
+
+/// The example flight-preparation rule written by `mimir init`.
+pub const EXAMPLE_FLIGHT_RULE: &str = r#"# Example rule: suggest a brief before an upcoming flight.
+# Drop more rule files into this directory; each file is one rule.
+name = "flight.prep"
+description = "Suggest a brief when a flight is within 24 hours"
+version = 1
+cooldown = "12h"
+
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+within = "24h"
+
+[evidence]
+recall_query = "What do I know about {{title}} and my travel preferences?"
+recall_tags = ["dom:travel"]
+mental_model = "preferences"
+max_tokens = 1000
+
+[policy]
+mode = "suggest"
+quiet_hours = "22:00-07:00"
+
+[action]
+type = "agent_run"
+goal = "Prepare a short, practical brief for the upcoming flight {{title}} on {{date}} at {{time}} from {{location}}. Check the weather at the destination if you can, and note anything from memory that matters for this trip."
+tools = ["memory_recall", "memory_reflect", "get_weather", "get_current_time"]
+max_turns = 5
+max_seconds = 90
+notify_title = "Upcoming flight: {{title}}"
+"#;
+
+/// Resolve the config path: explicit `--config`, else `MIMIR_CONFIG`, else
+/// the default location.
+fn resolve_config_path(override_path: Option<&PathBuf>) -> PathBuf {
+    override_path
+        .cloned()
+        .unwrap_or_else(Config::default_config_path)
 }
 
-fn set_tool_permission_or_exit(registry: &ToolRegistry, name: &str, permission: ToolPermission) {
-    if let Err(e) = registry.set_permission(name, permission) {
-        exit_with_error(e);
+fn load_config(override_path: Option<&PathBuf>) -> Result<(Config, PathBuf)> {
+    let path = resolve_config_path(override_path);
+    let config = Config::load_from(&path)
+        .with_context(|| format!("loading config from {}", path.display()))?;
+    Ok((config, path))
+}
+
+fn memory_from_config(config: &Config) -> Result<Arc<dyn Memory>> {
+    let memory = HindsightMemory::new(config.hindsight_config())
+        .context("building the Hindsight memory client")?;
+    Ok(Arc::new(memory))
+}
+
+fn client_from_config(config: &Config) -> Result<DaemonClient> {
+    DaemonClient::new(&config.daemon.listen).context("building the daemon client")
+}
+
+fn fmt_time(dt: DateTime<Utc>) -> String {
+    dt.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
+fn parse_tags(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace(char::is_whitespace, "-"))
+        .collect()
+}
+
+fn build_harness(config: &Config, memory: Arc<dyn Memory>) -> Result<Harness> {
+    let llm = Arc::new(LlmClient::new(&config.llm).context("building the LLM client")?);
+    let tools = Arc::new(default_registry(memory));
+    Ok(Harness::new(
+        llm,
+        tools,
+        HarnessConfig {
+            max_rounds: config.agent.max_rounds.max(1),
+            max_seconds: config.agent.max_seconds.max(1),
+            system_prompt: config
+                .agent
+                .system_prompt
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
+        },
+    ))
+}
+
+/// Fetch the user's preference mental model as a context block, if present.
+async fn preference_context(memory: &Arc<dyn Memory>) -> Option<String> {
+    match memory.mental_model("preferences").await {
+        Ok(Some(model)) => model
+            .content
+            .filter(|c| !c.trim().is_empty())
+            .map(|content| {
+                format!(
+                    "User preference profile ({}): {}",
+                    model.name,
+                    content.trim()
+                )
+            }),
+        _ => None,
     }
 }
 
-fn persist_tools_or_exit(registry: &ToolRegistry) {
-    if let Err(e) = persist_tools(registry) {
-        exit_with_error(format!("Error saving tools config: {e}"));
+/// Dispatch a parsed CLI command.
+pub async fn dispatch(cli: Cli) -> Result<()> {
+    let config_arg = cli.config;
+    match cli.command {
+        Commands::Init => cmd_init(config_arg.as_ref()).await,
+        Commands::Start => cmd_start(config_arg.as_ref()).await,
+        Commands::Daemon => {
+            let (config, _) = load_config(config_arg.as_ref())?;
+            crate::daemon::run_daemon(config).await
+        }
+        Commands::Stop => cmd_stop(config_arg.as_ref()).await,
+        Commands::Status { json } => cmd_status(config_arg.as_ref(), json).await,
+        Commands::Run {
+            task,
+            context,
+            verbose,
+        } => cmd_run(config_arg.as_ref(), task, context, verbose).await,
+        Commands::Chat { no_remember } => cmd_chat(config_arg.as_ref(), no_remember).await,
+        Commands::Inbox { all, limit, json } => {
+            cmd_inbox(config_arg.as_ref(), all, limit, json).await
+        }
+        Commands::Approve { id, json } => cmd_decide(config_arg.as_ref(), &id, true, json).await,
+        Commands::Reject { id, json } => cmd_decide(config_arg.as_ref(), &id, false, json).await,
+        Commands::Rules { command } => cmd_rules(config_arg.as_ref(), command).await,
+        Commands::Memory { command } => cmd_memory(config_arg.as_ref(), command).await,
+        Commands::Calendar { command } => cmd_calendar(config_arg.as_ref(), command).await,
+        Commands::Events { json } => cmd_events(config_arg.as_ref(), json).await,
+        Commands::Decisions { limit, json } => {
+            cmd_decisions(config_arg.as_ref(), limit, json).await
+        }
+        Commands::Trigger { file, json } => cmd_trigger(config_arg.as_ref(), &file, json).await,
     }
 }
 
-fn set_skill_permission_or_exit(registry: &SkillRegistry, name: &str, permission: ToolPermission) {
-    if let Err(e) = registry.set_permission(name, permission) {
-        exit_with_error(e);
+// ---------------------------------------------------------------------------
+// init / lifecycle
+// ---------------------------------------------------------------------------
+
+async fn cmd_init(config_arg: Option<&PathBuf>) -> Result<()> {
+    let config_path = resolve_config_path(config_arg);
+    if config_path.exists() {
+        println!("Config already exists at {}", config_path.display());
+    } else {
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::write(&config_path, example_config_toml())
+            .with_context(|| format!("writing {}", config_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+        }
+        println!("Wrote {}", config_path.display());
     }
+
+    let (config, _) = load_config(config_arg)?;
+    std::fs::create_dir_all(config.data_dir())
+        .with_context(|| format!("creating {}", config.data_dir().display()))?;
+    let rules_dir = config.rules_dir();
+    std::fs::create_dir_all(&rules_dir)
+        .with_context(|| format!("creating {}", rules_dir.display()))?;
+    let has_rules = std::fs::read_dir(&rules_dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("toml"))
+        })
+        .unwrap_or(false);
+    if !has_rules {
+        let rule_path = rules_dir.join("flight_prep.toml");
+        std::fs::write(&rule_path, EXAMPLE_FLIGHT_RULE)
+            .with_context(|| format!("writing {}", rule_path.display()))?;
+        println!("Wrote example rule {}", rule_path.display());
+    }
+    println!("Data directory: {}", config.data_dir().display());
+    println!(
+        "Next: set your LLM credentials in {}, then run `mimir start`.",
+        config_path.display()
+    );
+    Ok(())
 }
 
-fn persist_skills_permissions_or_exit(registry: &SkillRegistry) {
-    if let Err(e) = persist_skills_permissions(registry) {
-        exit_with_error(format!("Error saving skills permissions: {e}"));
+async fn cmd_start(config_arg: Option<&PathBuf>) -> Result<()> {
+    let (config, config_path) = load_config(config_arg)?;
+    let client = client_from_config(&config)?;
+    if client.is_running().await {
+        println!(
+            "Mimir daemon is already running at {}.",
+            config.daemon.listen
+        );
+        return Ok(());
     }
+    std::fs::create_dir_all(config.data_dir())
+        .with_context(|| format!("creating {}", config.data_dir().display()))?;
+    let log_path = config.log_path();
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("opening log file {}", log_path.display()))?;
+    let exe = std::env::current_exe().context("locating the mimir executable")?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--config")
+        .arg(&config_path)
+        .arg("daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file.try_clone()?))
+        .stderr(std::process::Stdio::from(log_file));
+    let child = command.spawn().context("spawning the daemon")?;
+    // Detach: we do not wait on the child; the daemon writes its own pid file.
+    let pid = child.id();
+    for _ in 0..60 {
+        if client.is_running().await {
+            println!(
+                "Mimir daemon started (pid {pid}) at {}.",
+                config.daemon.listen
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!(
+        "Mimir daemon did not become healthy within 6s; check {}",
+        log_path.display()
+    );
 }
 
-fn parse_skill_source(orig: &str) -> SkillSource {
-    match orig.to_lowercase().as_str() {
-        "builtin" => SkillSource::Builtin,
-        "user" => SkillSource::User,
-        "generated" => SkillSource::Generated,
-        _ => exit_with_error(format!(
-            "invalid origin '{orig}'. Use builtin, user, or generated."
-        )),
+async fn cmd_stop(config_arg: Option<&PathBuf>) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let client = client_from_config(&config)?;
+    if !client.is_running().await {
+        println!("Mimir daemon is not running.");
+        return Ok(());
     }
+    client
+        .shutdown()
+        .await
+        .context("asking the daemon to shut down")?;
+    for _ in 0..60 {
+        if !client.is_running().await {
+            println!("Mimir daemon stopped.");
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("Mimir daemon did not stop within 6s");
 }
 
-fn validate_skill_name(name: &str) {
-    if name.contains('/') || name.contains('\\') || name.contains("..") || name.is_empty() {
-        exit_with_error(format!("invalid skill name: '{name}'"));
+async fn cmd_status(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let client = client_from_config(&config)?;
+    let status = match client.status().await {
+        Ok(status) => status,
+        Err(crate::client::ClientError::Unreachable { .. }) => {
+            if json {
+                println!("{}", json!({"status": "stopped"}));
+            } else {
+                println!("Mimir daemon is not running.");
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e).context("querying daemon status"),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        println!(
+            "Mimir daemon: {}",
+            status["status"].as_str().unwrap_or("unknown")
+        );
+        println!(
+            "  version:           {}",
+            status["version"].as_str().unwrap_or("?")
+        );
+        println!(
+            "  listen:            {}",
+            status["listen"].as_str().unwrap_or("?")
+        );
+        println!(
+            "  bank:              {}",
+            status["bank"].as_str().unwrap_or("?")
+        );
+        println!(
+            "  hindsight:         {}",
+            status["hindsight_url"].as_str().unwrap_or("?")
+        );
+        println!("  rules:             {}", status["rules"]);
+        println!("  pending approvals: {}", status["pending_approvals"]);
     }
+    Ok(())
 }
 
-pub async fn handle_tool_command(command: ToolCommands) {
-    let registry = ToolRegistry::with_builtins();
+// ---------------------------------------------------------------------------
+// harness: run / chat
+// ---------------------------------------------------------------------------
 
-    if let Some(path) = ToolsConfig::default_path()
-        && path.exists()
-    {
-        if let Err(e) = registry.load_tools_config(&path) {
-            exit_with_error(format!("failed to load tools config: {e}"));
+async fn cmd_run(
+    config_arg: Option<&PathBuf>,
+    task: String,
+    context: Vec<String>,
+    verbose: bool,
+) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let memory = memory_from_config(&config)?;
+    let harness = build_harness(&config, memory.clone())?;
+    let mut context_blocks = context;
+    if let Some(pref) = preference_context(&memory).await {
+        context_blocks.insert(0, pref);
+    }
+    let outcome = harness
+        .run(HarnessRequest {
+            task,
+            context: context_blocks,
+        })
+        .await
+        .context("running the harness")?;
+    if verbose {
+        for call in &outcome.tool_invocations {
+            eprintln!("[tool] {} {}", call.name, call.arguments);
+            let preview: String = call.output.chars().take(300).collect();
+            eprintln!("       -> {preview}");
+        }
+        eprintln!(
+            "[rounds: {}, tool calls: {}]",
+            outcome.rounds,
+            outcome.tool_invocations.len()
+        );
+    }
+    println!("{}", outcome.text);
+    Ok(())
+}
+
+async fn cmd_chat(config_arg: Option<&PathBuf>, no_remember: bool) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let memory = memory_from_config(&config)?;
+    let harness = build_harness(&config, memory.clone())?;
+    let session_id = Uuid::new_v4().to_string();
+    let mut transcript: Vec<(String, String)> = Vec::new();
+    println!("Mimir chat — type a message, `exit` or EOF to quit.");
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    loop {
+        print!("mimir> ");
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        if input.read_line(&mut line).context("reading stdin")? == 0 {
+            break;
+        }
+        let task = line.trim().to_string();
+        if task.is_empty() {
+            continue;
+        }
+        if task == "exit" || task == "quit" {
+            break;
+        }
+        let mut context = Vec::new();
+        if let Some(pref) = preference_context(&memory).await {
+            context.push(pref);
+        }
+        match harness
+            .run(HarnessRequest {
+                task: task.clone(),
+                context,
+            })
+            .await
+        {
+            Ok(outcome) => {
+                println!("{}\n", outcome.text);
+                if !no_remember {
+                    transcript.push((task, outcome.text));
+                    let doc_id = document_id("chat", &session_id);
+                    let mut doc = RetainDoc::new(doc_id)
+                        .tag(tag::source("chat"))
+                        .tag(tag::kind("conversation"));
+                    for (user, assistant) in &transcript {
+                        doc = doc.item(
+                            RetainItem::new(format!(
+                                "User said: {user}\nMimir answered: {assistant}"
+                            ))
+                            .with_context("Chat session with Mimir")
+                            .with_timestamp(Utc::now()),
+                        );
+                    }
+                    if let Err(e) = memory.retain(doc).await {
+                        eprintln!("warning: could not retain chat session: {e}");
+                    }
+                }
+            }
+            Err(e) => eprintln!("error: {e}"),
         }
     }
+    Ok(())
+}
 
-    match command {
-        ToolCommands::List => {
-            let tools = registry.list();
-            if tools.is_empty() {
-                println!("No tools registered.");
-                return;
+// ---------------------------------------------------------------------------
+// inbox / approvals
+// ---------------------------------------------------------------------------
+
+fn print_approval(approval: &Approval) {
+    let status = approval.status.as_str();
+    println!("{}  [{}]  {}", approval.id, status, approval.title);
+    for line in approval.body.lines() {
+        println!("    {line}");
+    }
+    println!(
+        "    rule={}  evidence={}  created={}",
+        approval.rule_name,
+        approval.evidence.len(),
+        fmt_time(approval.created_at)
+    );
+}
+
+async fn cmd_inbox(config_arg: Option<&PathBuf>, all: bool, limit: u32, json: bool) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let client = client_from_config(&config)?;
+    let approvals = client
+        .inbox(all, limit)
+        .await
+        .context("listing the inbox")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&approvals)?);
+        return Ok(());
+    }
+    if approvals.is_empty() {
+        if all {
+            println!("No approvals yet.");
+        } else {
+            println!("Inbox is empty.");
+        }
+        return Ok(());
+    }
+    for approval in &approvals {
+        print_approval(approval);
+        println!();
+    }
+    if !all {
+        println!("Approve: mimir approve <id>");
+        println!("Reject:  mimir reject <id>");
+    }
+    Ok(())
+}
+
+async fn cmd_decide(
+    config_arg: Option<&PathBuf>,
+    id: &str,
+    approve: bool,
+    json: bool,
+) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let client = client_from_config(&config)?;
+    let approval = if approve {
+        client
+            .approve(id)
+            .await
+            .with_context(|| format!("approving suggestion {id}"))?
+    } else {
+        client
+            .reject(id)
+            .await
+            .with_context(|| format!("rejecting suggestion {id}"))?
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&approval)?);
+    } else if approve {
+        println!("Approved and delivered: {}", approval.title);
+    } else {
+        println!("Rejected: {} (recorded as feedback)", approval.title);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// rules
+// ---------------------------------------------------------------------------
+
+fn rule_trigger_summary(rule: &Rule) -> String {
+    use mimir_agency::rule::RuleTriggerKind;
+    match rule.trigger.kind {
+        RuleTriggerKind::EventUpcoming => {
+            let mut parts = vec!["event_upcoming".to_string()];
+            if let Some(kind) = &rule.trigger.event_kind {
+                parts.push(format!("kind={kind}"));
             }
-            println!("{:<20} {:<10} {:<12}", "Name", "Source", "Permission");
-            println!("{}", "-".repeat(44));
-            for meta in tools {
-                let source = match meta.source {
-                    ToolSource::Native => "native",
-                    ToolSource::Cli => "cli",
-                };
+            if let Some(within) = &rule.trigger.within {
+                parts.push(format!("within={within}"));
+            }
+            parts.join(" ")
+        }
+        RuleTriggerKind::MemoryChanged => {
+            if rule.trigger.tags.is_empty() {
+                "memory_changed".to_string()
+            } else {
+                format!("memory_changed tags={}", rule.trigger.tags.join(","))
+            }
+        }
+    }
+}
+
+fn rule_action_summary(rule: &Rule) -> &'static str {
+    use mimir_agency::rule::RuleAction;
+    match &rule.action {
+        RuleAction::AgentRun { .. } => "agent_run",
+        RuleAction::Notify { .. } => "notify",
+    }
+}
+
+async fn cmd_rules(config_arg: Option<&PathBuf>, command: Option<RulesCommand>) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let set = RuleSet::from_dir(&config.rules_dir())
+        .with_context(|| format!("loading rules from {}", config.rules_dir().display()))?;
+    match command.unwrap_or(RulesCommand::List { json: false }) {
+        RulesCommand::List { json } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(set.rules())?);
+                return Ok(());
+            }
+            if set.is_empty() {
                 println!(
-                    "{:<20} {:<10} {:<12}",
-                    meta.name,
-                    source,
-                    meta.permission.as_str(),
+                    "No rules loaded from {}. Add .toml rule files or run `mimir init`.",
+                    config.rules_dir().display()
+                );
+                return Ok(());
+            }
+            for rule in set.rules() {
+                let flag = if rule.enabled { "on " } else { "off" };
+                println!(
+                    "{flag}  {:<24}  {:<9}  {:<40}  {}",
+                    rule.name,
+                    rule.policy.mode.as_str(),
+                    rule_trigger_summary(rule),
+                    rule_action_summary(rule),
                 );
             }
+            Ok(())
         }
-        ToolCommands::Enable { name } => {
-            set_tool_permission_or_exit(&registry, &name, ToolPermission::Auto);
-            persist_tools_or_exit(&registry);
-            println!("Tool '{name}' enabled (permission: auto).");
-        }
-        ToolCommands::Disable { name } => {
-            set_tool_permission_or_exit(&registry, &name, ToolPermission::Disabled);
-            persist_tools_or_exit(&registry);
-            println!("Tool '{name}' disabled.");
-        }
-        ToolCommands::Permission { name, level } => {
-            let permission = match level.parse::<ToolPermission>() {
-                Ok(p) => p,
-                Err(e) => exit_with_error(format!("invalid permission level: {e}")),
+        RulesCommand::Show { name } => {
+            let Some(rule) = set.get(&name) else {
+                bail!(
+                    "no rule named `{name}` in {} (have: {})",
+                    config.rules_dir().display(),
+                    set.rules()
+                        .iter()
+                        .map(|r| r.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
             };
-            set_tool_permission_or_exit(&registry, &name, permission);
-            persist_tools_or_exit(&registry);
-            println!("Tool '{name}' permission set to {}.", permission.as_str());
+            println!(
+                "{}",
+                toml::to_string_pretty(rule).context("rendering rule")?
+            );
+            Ok(())
         }
     }
 }
 
-pub async fn handle_skill_command(command: SkillCommands) {
-    let registry = SkillRegistry::with_builtins();
+// ---------------------------------------------------------------------------
+// memory
+// ---------------------------------------------------------------------------
 
-    let sdir = skills_dir();
-    if let Err(e) = registry.load_user_skills(&sdir).await {
-        eprintln!("Warning: failed to load user skills: {e}");
-    }
-
-    // Load persisted permission overrides.
-    if let Some(path) = SkillsPermissionsConfig::default_path()
-        && path.exists()
-    {
-        match SkillsPermissionsConfig::load(&path) {
-            Ok(config) => {
-                for (name, permission) in config.permissions {
-                    let _ = registry.set_permission(&name, permission);
-                }
+async fn cmd_memory(config_arg: Option<&PathBuf>, command: MemoryCommand) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let memory = memory_from_config(&config)?;
+    match command {
+        MemoryCommand::Recall {
+            query,
+            tags,
+            max_tokens,
+            json,
+        } => {
+            let mut recall = RecallQuery::new(query.clone()).with_tags(parse_tags(tags.as_deref()));
+            if let Some(max) = max_tokens {
+                recall = recall.with_max_tokens(max);
             }
-            Err(e) => {
-                eprintln!("Warning: failed to load skills permissions: {e}");
+            let results = memory
+                .recall(recall)
+                .await
+                .context("recalling from memory")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+                return Ok(());
             }
+            if results.is_empty() {
+                println!("No matching memories.");
+                return Ok(());
+            }
+            for ev in &results {
+                println!(
+                    "• {}  [{}]  (doc: {})",
+                    ev.text,
+                    ev.fact_type.as_deref().unwrap_or("memory"),
+                    ev.document_id.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+        MemoryCommand::Reflect { query, tags, json } => {
+            let reflection = memory
+                .reflect(ReflectQuery::new(query).with_tags(parse_tags(tags.as_deref())))
+                .await
+                .context("reflecting over memory")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reflection)?);
+            } else {
+                println!("{}", reflection.text);
+            }
+            Ok(())
+        }
+        MemoryCommand::Remember {
+            content,
+            tags,
+            document_id: doc_id,
+            context,
+            wait,
+            json,
+        } => {
+            let doc_id =
+                doc_id.unwrap_or_else(|| document_id("harness", &Uuid::new_v4().to_string()));
+            let mut doc = RetainDoc::new(doc_id).tag(tag::SOURCE_MIMIR).wait(wait);
+            for t in parse_tags(tags.as_deref()) {
+                doc = doc.tag(t);
+            }
+            let mut item = RetainItem::new(content);
+            if let Some(context) = context {
+                item = item.with_context(context);
+            }
+            doc = doc.item(item);
+            let receipt = memory.retain(doc).await.context("retaining to memory")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+            } else {
+                println!(
+                    "Remembered {} ({} item(s){}).",
+                    receipt.document_id,
+                    receipt.items_count,
+                    if receipt.accepted_async {
+                        ", async"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(())
         }
     }
+}
 
+// ---------------------------------------------------------------------------
+// calendar
+// ---------------------------------------------------------------------------
+
+async fn cmd_calendar(config_arg: Option<&PathBuf>, command: CalendarCommand) -> Result<()> {
     match command {
-        SkillCommands::List { origin, tag } => {
-            let skills = match (origin, tag) {
-                (Some(orig), Some(t)) => {
-                    let source = parse_skill_source(&orig);
-                    registry
-                        .list_by_source(source)
-                        .into_iter()
-                        .filter(|m| m.tags.iter().any(|tag| tag.eq_ignore_ascii_case(&t)))
-                        .collect()
-                }
-                (Some(orig), None) => {
-                    let source = parse_skill_source(&orig);
-                    registry.list_by_source(source)
-                }
-                (None, Some(t)) => registry.list_by_tag(&t),
-                (None, None) => registry.list(),
-            };
-
-            if skills.is_empty() {
-                println!("No skills registered.");
-                return;
+        CalendarCommand::Parse {
+            file,
+            account,
+            json,
+        } => {
+            let ical = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let events = events_from_ical(&ical, &account);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+                return Ok(());
+            }
+            if events.is_empty() {
+                println!("No events found in {}.", file.display());
+                return Ok(());
+            }
+            for event in &events {
+                println!(
+                    "{}  {:<9}  {}{}{}",
+                    fmt_time(event.starts_at),
+                    event.event_kind.as_str(),
+                    event.title,
+                    event
+                        .location
+                        .as_ref()
+                        .map(|l| format!(" @ {l}"))
+                        .unwrap_or_default(),
+                    if event.is_cancelled() {
+                        "  [CANCELLED]"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(())
+        }
+        CalendarCommand::Import { file, account } => {
+            let (config, _) = load_config(config_arg)?;
+            let ical = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let events = events_from_ical(&ical, &account);
+            let (importable, cancelled) = split_cancelled(events);
+            if importable.is_empty() {
+                println!(
+                    "No importable events in {} ({} cancelled skipped).",
+                    file.display(),
+                    cancelled
+                );
+                return Ok(());
+            }
+            let client = client_from_config(&config)?;
+            let result = client
+                .ingest_calendar(&importable)
+                .await
+                .context("sending events to the daemon")?;
+            let stored = result["stored"].as_u64().unwrap_or(0);
+            println!(
+                "Imported {stored} event(s) from {} ({} cancelled skipped).",
+                file.display(),
+                cancelled
+            );
+            for event in &importable {
+                println!(
+                    "  {}  {:<9}  {}",
+                    fmt_time(event.starts_at),
+                    event.event_kind.as_str(),
+                    event.title
+                );
             }
             println!(
-                "{:<25} {:<10} {:<12} {:<10}",
-                "Name", "Source", "Permission", "Version"
+                "The scheduler will emit `event.upcoming` triggers as events enter the look-ahead window."
             );
-            println!("{}", "-".repeat(60));
-            for meta in skills {
-                let source = match meta.source {
-                    SkillSource::Builtin => "builtin",
-                    SkillSource::User => "user",
-                    SkillSource::Generated => "generated",
-                };
-                println!(
-                    "{:<25} {:<10} {:<12} {:<10}",
-                    meta.name,
-                    source,
-                    meta.permission.as_str(),
-                    meta.version,
-                );
-            }
+            Ok(())
         }
-        SkillCommands::Show { name } => {
-            let meta = registry.metadata(&name);
-            let Some(meta) = meta else {
-                exit_with_error(format!("skill '{name}' not found."));
-            };
-            println!("Name:        {}", meta.name);
-            println!("Description: {}", meta.description);
-            println!("Source:      {:?}", meta.source);
-            println!("Permission:  {}", meta.permission.as_str());
-            println!("Version:     {}", meta.version);
-            if !meta.tags.is_empty() {
-                println!("Tags:        {}", meta.tags.join(", "));
-            }
-        }
-        SkillCommands::Add { path } => {
-            let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-            validate_skill_name(&file_name);
-            if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                exit_with_error("skill file must have a .md extension");
-            }
-            let contents = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| exit_with_error(format!("failed to read skill file: {e}")));
-            let def = mimir_core::skills::markdown::parse_skill_file(&contents)
-                .unwrap_or_else(|e| exit_with_error(format!("failed to parse skill file: {e}")));
-            let skill = mimir_core::skills::markdown::MarkdownSkill::from_definition(def)
-                .unwrap_or_else(|e| exit_with_error(format!("failed to build skill: {e}")));
-            let name = skill.name().to_string();
-            // Validate the skill name from the parsed content before using it to construct paths
-            validate_skill_name(&name);
-            let metadata = mimir_core::skills::markdown::build_metadata(
-                &skill,
-                &skill.version,
-                &skill.tags,
-                Some(&path),
-            );
-            registry
-                .register_with_metadata(std::sync::Arc::new(skill), metadata)
-                .unwrap_or_else(|e| exit_with_error(e));
+    }
+}
 
-            let sdir = skills_dir();
-            std::fs::create_dir_all(&sdir).unwrap_or_else(|e| {
-                exit_with_error(format!("failed to create skills directory: {e}"))
-            });
-            let dest = sdir.join(format!("{name}.md"));
-            // Defensive: ensure the computed destination does not escape the skills directory.
-            if !dest.starts_with(&sdir) {
-                exit_with_error("skill name would escape the skills directory");
-            }
-            std::fs::copy(&path, &dest).unwrap_or_else(|e| {
-                exit_with_error(format!("failed to copy skill to config dir: {e}"))
-            });
+// ---------------------------------------------------------------------------
+// events / decisions / trigger
+// ---------------------------------------------------------------------------
 
-            println!("Skill '{name}' added successfully.");
-        }
-        SkillCommands::Delete { name } => {
-            validate_skill_name(&name);
-            let meta = registry.metadata(&name);
-            let path = meta
+async fn cmd_events(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let client = client_from_config(&config)?;
+    let events: Vec<CalendarEvent> = client.events().await.context("listing events")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&events)?);
+        return Ok(());
+    }
+    if events.is_empty() {
+        println!("No events stored. Import one with `mimir calendar import <file.ics>`.");
+        return Ok(());
+    }
+    for event in &events {
+        println!(
+            "{}  {:<10}  {}{}",
+            fmt_time(event.starts_at),
+            event.event_kind.as_str(),
+            event.title,
+            event
+                .location
                 .as_ref()
-                .and_then(|m| m.source_path.clone())
-                .unwrap_or_else(|| skills_dir().join(format!("{name}.md")));
-            // Remove the file first; if it fails, keep the registry entry
-            // so the user can retry.
-            if path.exists() {
-                std::fs::remove_file(&path).unwrap_or_else(|e| {
-                    exit_with_error(format!("failed to remove skill file: {e}"))
-                });
+                .map(|l| format!(" @ {l}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_decisions(config_arg: Option<&PathBuf>, limit: u32, json: bool) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let client = client_from_config(&config)?;
+    let decisions: Vec<DecisionRecord> =
+        client.decisions(limit).await.context("listing decisions")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&decisions)?);
+        return Ok(());
+    }
+    if decisions.is_empty() {
+        println!("No decisions recorded yet.");
+        return Ok(());
+    }
+    for d in &decisions {
+        println!(
+            "{}  {:<20}  {:<17}  score {:.2}  {}",
+            fmt_time(d.created_at),
+            d.rule_name,
+            d.outcome,
+            d.score,
+            d.reason
+        );
+        if !d.evidence.is_empty() {
+            println!("    evidence: {}", d.evidence.len());
+            for ev in &d.evidence {
+                let preview: String = ev.text.chars().take(120).collect();
+                println!("      - [{}] {}", ev.id, preview);
             }
-            registry
-                .delete(&name)
-                .unwrap_or_else(|e| exit_with_error(e));
-            println!("Skill '{name}' deleted.");
-        }
-        SkillCommands::Enable { name } => {
-            validate_skill_name(&name);
-            set_skill_permission_or_exit(&registry, &name, ToolPermission::Auto);
-            persist_skills_permissions_or_exit(&registry);
-            println!("Skill '{name}' enabled (permission: auto).");
-        }
-        SkillCommands::Disable { name } => {
-            validate_skill_name(&name);
-            set_skill_permission_or_exit(&registry, &name, ToolPermission::Disabled);
-            persist_skills_permissions_or_exit(&registry);
-            println!("Skill '{name}' disabled.");
         }
     }
+    Ok(())
 }
 
-fn persist_tools(registry: &ToolRegistry) -> Result<(), mimir_core::tools::ToolError> {
-    let path = ToolsConfig::default_path().ok_or_else(|| {
-        mimir_core::tools::ToolError::execution_failed(
-            "tools_config",
-            "could not determine config directory",
-        )
-    })?;
-    registry.save_tools_config(&path)
-}
-
-fn persist_skills_permissions(
-    registry: &SkillRegistry,
-) -> Result<(), mimir_core::skills::SkillError> {
-    let path = SkillsPermissionsConfig::default_path().ok_or_else(|| {
-        mimir_core::skills::SkillError::execution_failed(
-            "skills_permissions_config",
-            "could not determine config directory",
-        )
-    })?;
-    let mut permissions = std::collections::HashMap::new();
-    for meta in registry.list() {
-        if meta.source != SkillSource::Builtin && meta.permission != ToolPermission::Auto {
-            permissions.insert(meta.name, meta.permission);
-        }
+async fn cmd_trigger(config_arg: Option<&PathBuf>, file: &str, json: bool) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let client = client_from_config(&config)?;
+    let text = if file == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("reading trigger from stdin")?;
+        buf
+    } else {
+        std::fs::read_to_string(Path::new(file)).with_context(|| format!("reading {file}"))?
+    };
+    let trigger: Trigger = serde_json::from_str(&text).context("parsing trigger JSON")?;
+    let result = client
+        .trigger(&trigger)
+        .await
+        .context("submitting the trigger")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        let submitted = result["submitted"].as_bool().unwrap_or(false);
+        println!(
+            "Trigger {} {}",
+            trigger.dedupe_key,
+            if submitted {
+                "submitted"
+            } else {
+                "already processed (duplicate)"
+            }
+        );
     }
-    let config = SkillsPermissionsConfig { permissions };
-    config.save(&path)
+    Ok(())
 }

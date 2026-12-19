@@ -1,0 +1,178 @@
+//! Triggers: what wakes the daemon.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Where a trigger came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    /// A timer (scheduler-driven, e.g. an upcoming event).
+    Timer,
+    /// A connector record (typed, parsed deterministically).
+    Connector,
+    /// A memory change reported by Hindsight (out-of-band writes included).
+    Memory,
+}
+
+impl TriggerKind {
+    /// Lowercase wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timer => "timer",
+            Self::Connector => "connector",
+            Self::Memory => "memory",
+        }
+    }
+}
+
+/// The typed payload a trigger carries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TriggerPayload {
+    /// A calendar event is coming up.
+    EventUpcoming(EventUpcoming),
+    /// Something in the memory bank changed.
+    MemoryChanged(MemoryChanged),
+}
+
+/// Typed payload for an upcoming calendar event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventUpcoming {
+    /// The event's stable id.
+    pub event_id: String,
+    /// Event title.
+    pub title: String,
+    /// Start time (UTC).
+    pub starts_at: DateTime<Utc>,
+    /// End time (UTC), if known.
+    #[serde(default)]
+    pub ends_at: Option<DateTime<Utc>>,
+    /// Where it happens, if known.
+    #[serde(default)]
+    pub location: Option<String>,
+    /// `flight` or `appointment`.
+    pub event_kind: String,
+    /// Attendee display names.
+    #[serde(default)]
+    pub attendees: Vec<String>,
+    /// The memory document this event was retained as, if any.
+    #[serde(default)]
+    pub document_id: Option<String>,
+}
+
+/// Typed payload for a memory-change notification from Hindsight.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryChanged {
+    /// Hindsight event type (`retain.completed`, `consolidation.completed`, …).
+    pub event: String,
+    /// The bank the change happened in.
+    pub bank_id: String,
+    /// Hindsight operation id, if present.
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    /// Operation status, if present.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// The document involved, if any (retain events carry it).
+    #[serde(default)]
+    pub document_id: Option<String>,
+    /// Tags carried by the event (retain events carry the document's tags).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// A short summary of what changed, when the event describes it.
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+/// A trigger delivered to the agency engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Trigger {
+    /// Unique trigger id.
+    pub id: String,
+    /// Trigger family.
+    pub kind: TriggerKind,
+    /// When the trigger occurred.
+    pub occurred_at: DateTime<Utc>,
+    /// Dedupe key; the ledger ignores a trigger whose key was seen before.
+    pub dedupe_key: String,
+    /// Tags used by rules to subscribe (e.g. `src:calendar`, `dom:travel`).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// The typed payload.
+    pub payload: TriggerPayload,
+}
+
+impl Trigger {
+    /// Build a trigger with a fresh id.
+    pub fn new(
+        kind: TriggerKind,
+        dedupe_key: impl Into<String>,
+        occurred_at: DateTime<Utc>,
+        tags: Vec<String>,
+        payload: TriggerPayload,
+    ) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind,
+            occurred_at,
+            dedupe_key: dedupe_key.into(),
+            tags,
+            payload,
+        }
+    }
+
+    /// A one-line human summary of the trigger, used for default recall
+    /// queries and logs.
+    pub fn summary(&self) -> String {
+        match &self.payload {
+            TriggerPayload::EventUpcoming(e) => {
+                let mut s = format!("{} at {}", e.title, e.starts_at.to_rfc3339());
+                if let Some(location) = &e.location {
+                    s.push_str(&format!(", {location}"));
+                }
+                s
+            }
+            TriggerPayload::MemoryChanged(m) => {
+                let mut s = format!("{} in bank {}", m.event, m.bank_id);
+                if let Some(doc) = &m.document_id {
+                    s.push_str(&format!(" (document {doc})"));
+                }
+                s
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigger_json_round_trips() {
+        let trigger = Trigger::new(
+            TriggerKind::Connector,
+            "event.upcoming:calendar:default:uid-1",
+            chrono::DateTime::parse_from_rfc3339("2026-12-19T10:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            vec!["src:calendar".into(), "kind:flight".into()],
+            TriggerPayload::EventUpcoming(EventUpcoming {
+                event_id: "calendar:default:uid-1".into(),
+                title: "Flight NZ123".into(),
+                starts_at: chrono::DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                ends_at: None,
+                location: Some("Auckland Airport".into()),
+                event_kind: "flight".into(),
+                attendees: vec!["Alice".into()],
+                document_id: Some("mimir:calendar:default:uid-1".into()),
+            }),
+        );
+        let json = serde_json::to_string(&trigger).unwrap();
+        let back: Trigger = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, trigger);
+        assert!(back.summary().contains("Flight NZ123"));
+    }
+}

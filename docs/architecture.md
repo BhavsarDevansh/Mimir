@@ -1,0 +1,141 @@
+# Architecture (slice 0)
+
+Mimir is a local daemon plus CLI. Hindsight is the memory; Mimir is the senses, judgement, and hands. This document covers the implementation of that split.
+
+## Crate map and dependency direction
+
+```text
+mimir (binary: CLI + daemon + HTTP API)
+  ├── mimir-agency ──▶ mimir-memory
+  │        └─────────▶ mimir-calendar
+  ├── mimir-core ────▶ mimir-memory
+  ├── mimir-memory
+  └── mimir-calendar
+```
+
+- `mimir-memory` depends on nothing Mimir-specific. It is the only crate that knows Hindsight's wire format.
+- `mimir-agency` depends on memory and calendar, never on the LLM client or the daemon. Its boundaries (`AgentRunner`, `Notifier`, `Clock`, `Memory`) make it fully testable without a network.
+- `mimir-core` is infrastructure: config, LLM client, harness loop, tools.
+- `mimir` wires everything: daemon tasks, the HTTP API, the CLI.
+
+## The memory boundary
+
+`mimir-memory::Memory` has four verbs, all in Mimir-owned types:
+
+```rust
+trait Memory {
+    async fn retain(&self, doc: RetainDoc) -> Result<RetainReceipt, MemoryError>;
+    async fn recall(&self, query: RecallQuery) -> Result<Vec<Evidence>, MemoryError>;
+    async fn reflect(&self, query: ReflectQuery) -> Result<Reflection, MemoryError>;
+    async fn mental_model(&self, id: &str) -> Result<Option<MentalModel>, MemoryError>;
+}
+```
+
+`HindsightMemory` maps these to the Hindsight REST API: `POST /v1/default/banks/{bank}/memories`, `/memories/recall`, `/reflect`, and `GET /mental-models/{id}`. `FakeMemory` is an in-memory double used across the test suite (replace-by-document-id, tag filtering, word-overlap ranking).
+
+### Conventions (`mimir-memory::conventions`)
+
+The personal bank is shared with other agents, so every Mimir write follows two rules:
+
+- **Document ids** are `mimir:<source>:<stable-id>` (e.g. `mimir:calendar:default:uid-1`, `mimir:feedback:<approval-id>`, `mimir:chat:<session-id>`). Hindsight's `replace` update mode is the default, so re-syncing replaces the document instead of duplicating.
+- **Tags** are namespaced lowercase slugs: `src:` (calendar, hindsight, chat, mimir), `dom:` (travel, schedule), `kind:` (flight, event, conversation), `ent:` (an entity, e.g. `ent:alice-smith`), `outcome:` (accepted, rejected, delivered), `rule:` (the rule that acted), `feedback:` (the feedback kind).
+
+**Retention hygiene.** `RetainItem::content` is human prose only. Bookkeeping (ids, kinds, accounts, rule names) goes in `context` or `metadata`. Hindsight's extraction treats content as things to remember about the user; anything shaped like agent bookkeeping in content gets extracted as a user fact. `RetainDoc::validate()` rejects empty content, empty documents, and whitespace in ids or tags before a network call is made.
+
+## Triggers
+
+A `Trigger` is a unique id, a family (`timer` / `connector` / `memory`), a `dedupe_key`, subscription `tags`, and a typed payload:
+
+- `event_upcoming`: from the calendar scheduler. Fields: event id, title, start/end, location, kind (`flight` / `appointment`), attendees, document id. Dedupe key `event.upcoming:<event-id>` — an event produces one upcoming trigger.
+- `memory_changed`: from Hindsight webhooks. Carries event type, bank, operation id, status, document id, tags, and a short summary. Dedupe key = Hindsight's `event_id`.
+
+Triggers are inserted into the ledger with a unique `dedupe_key`; a duplicate submit is ignored. The daemon processes them on a single worker task and marks them processed; triggers left unprocessed before a shutdown are re-queued at startup.
+
+## Rules, scoring, policy
+
+A rule is one `.toml` file in the rules directory (see `docs/rules.md` for all fields). The engine evaluates every enabled rule whose trigger selector matches:
+
+1. **Cooldown** (`rule.cooldown` against `rule_state.last_fired_at`) — skipped before any evidence work.
+2. **Evidence** — if the rule declares `evidence`, the engine runs `recall` (query template + tag filter + token budget) and reads the named `mental_model` (Hindsight's precomputed living document; cheap).
+3. **Score** (`mimir-agency::scoring`) — deterministic: `0.3 + 0.4*urgency + 0.2*evidence + 0.1*mental_model`, clamped to `0..=1`. Urgency bands for events: ≤2h → 1.0, ≤6h → 0.8, ≤24h → 0.5, ≤72h → 0.2, else 0.1; memory changes → 0.3. Evidence = `min(1, count/5)`.
+4. **Policy** (`mimir-agency::policy`) — order: cooldown → mode (`ignore` records an ignore) → `min_score` → quiet hours. `notify` mode downgrades to `suggest` inside quiet hours. `suggest` is the default mode.
+5. **Action** — `agent_run` (bounded harness with an allow-listed tool subset; goal and title are `{{var}}` templates over the trigger) or `notify` (fixed templates). In `suggest` mode the draft is stored as an approval and the rule's cooldown starts; in `notify` mode it is delivered immediately, the outcome is retained, and the cooldown starts.
+
+Every evaluated rule produces a `DecisionRecord` (rule name + version, score, outcome, reason, evidence list with memory ids). Rule failures become `failed` decisions rather than aborting other rules.
+
+## Approvals and feedback
+
+Approvals are the user's inbox: pending, executed, rejected, or failed. `approve` delivers the stored `DeliverAction`, marks the approval executed, and retains a feedback document (`mimir:feedback:<approval-id>`, tags `outcome:accepted`, `rule:<name>`) with plain prose about what the user approved. `reject` retains the rejection (`outcome:rejected`) and delivers nothing. Automatic notifications also retain a feedback document (`outcome:delivered`). Hindsight's consolidation can then synthesize observations and refresh preference mental models from this feedback.
+
+## Operational ledger (`mimir-agency::ledger`)
+
+A small SQLite database at `<data_dir>/ledger.sqlite` (WAL). It stores only what the system needs to run safely — never knowledge:
+
+| Table | Purpose |
+|---|---|
+| `events` | Typed calendar records (minimal fields a rule keys on) + `triggered_at`. |
+| `triggers` | Deduped trigger inbox (`dedupe_key` unique) + processed marker. Payload stored as JSON. |
+| `decisions` | Audit: trigger, rule, version, score, outcome, reason, evidence JSON. |
+| `approvals` | Inbox: title, body, status, deliver action JSON, evidence JSON, timestamps. |
+| `rule_state` | Per-rule `last_fired_at` and `fire_count` (cooldowns). |
+| `webhook_events` | Hindsight webhook `event_id` dedupe. |
+
+Timestamps are stored as RFC 3339 text. All queries are parameterised; the schema is applied idempotently at open.
+
+## Scheduler
+
+Every `daemon.scheduler_interval_secs` (and once at startup), the scheduler asks the ledger for non-cancelled events with `starts_at` in `(now, now + calendar_lookahead_hours]` that have never been triggered. Each becomes an `event.upcoming` trigger; the engine submit dedupes by key, and the event is marked triggered. If submit fails the event stays untriggered and is retried next tick.
+
+## Hindsight webhook receiver
+
+`POST /hooks/hindsight` accepts Hindsight's `retain.completed`, `consolidation.completed`, and `memory_defense.triggered` deliveries:
+
+- If `daemon.webhook_secret` is set, the receiver verifies `X-Hindsight-Signature-V2` (`t=<unix>,v1=<hex>` over `<timestamp>.<body>`, ±300 s tolerance) when present, falling back to `X-Hindsight-Signature` (`sha256=<hex>` over the raw body) when only v1 is sent — a stale v2 is never rescued by a valid v1. Both use constant-time MAC verification. Missing/malformed signatures return 401.
+- Event ids are deduped in `webhook_events` (a retry returns `{"duplicate": true}`).
+- The event is converted to a `memory_changed` trigger carrying the document's tags, so rules can subscribe to tags of interest (`trigger.tags` intersects the event's tags). An extra `src:hindsight` tag is added.
+
+If no secret is configured the receiver logs a warning at startup and accepts unverified requests — acceptable only because the daemon binds loopback by default. Set a secret and register the webhook with Hindsight for anything else.
+
+## Daemon HTTP API
+
+Loopback HTTP on `daemon.listen` (default `127.0.0.1:7777`), no auth beyond loopback binding:
+
+| Route | Purpose |
+|---|---|
+| `GET /status` | Version, bank, rules count, pending approvals. |
+| `POST /shutdown` | Graceful shutdown (also Ctrl-C / SIGTERM). |
+| `GET /inbox` | Pending approvals (`?all=true&limit=N` for history). |
+| `POST /approve/{id}` · `POST /reject/{id}` | Decide a suggestion. 404 unknown, 409 not pending. |
+| `POST /ingest/calendar` | Retain each non-cancelled event's document, then upsert the typed record. Retain-first means a Hindsight outage leaves nothing half-imported. |
+| `GET /events` | Stored calendar events. |
+| `GET /decisions?limit=N` | Audit log with evidence. |
+| `POST /trigger` | Submit a trigger JSON (manual/testing). |
+| `POST /hooks/hindsight` | Webhook receiver (above). |
+
+The CLI (`mimir/src/client.rs`) is a typed client for this API. `mimir run`/`chat`/`memory`/`rules`/`calendar parse` talk to Hindsight and the config directly without needing the daemon.
+
+## Harness and tools
+
+`mimir-core::harness::Harness` is a bounded tool loop: system prompt (role/goals only), user turn with task + context blocks, up to `max_rounds` LLM calls with tools, tool outputs fed back (unknown tools and malformed arguments return error text to the model instead of failing), a wall-clock budget, and a final tool-free call when the round budget is exhausted. Tool outputs are capped before entering the model context.
+
+Builtin tools: `memory_recall`, `memory_reflect`, `memory_remember`, `get_current_time`, `get_weather` (wttr.in). Tool arguments are plain JSON Schema; the LLM client uses OpenAI-compatible function calling and keeps wire types inside `mimir-core::llm`.
+
+Daemon-triggered runs (`AgentRunner`) get the subset of tools the rule allows, the rule's rendered goal, and a context pack built from the gathered evidence plus the preference mental model content. If a rule's tool list is empty, the default tool set is used; if no listed tool is registered, the run fails clearly.
+
+The CLI `run`/`chat` path uses the full registry and prepends a preference-mental-model context block when the `preferences` model exists (a 404 is silently ignored). Chat retains the growing transcript as one `mimir:chat:<session>` document (unless `--no-remember`).
+
+## Security notes
+
+- API keys are redacted in `Debug` implementations for the LLM and Hindsight clients.
+- `mimir init` writes the config with mode 0600 on Unix.
+- Notifications escape AppleScript string literals and strip newlines.
+- Weather location is percent-encoded into the wttr.in path.
+- The daemon has no remote auth: keep `daemon.listen` on loopback and configure `webhook_secret` before exposing the webhook endpoint.
+
+## Deliberate simplifications (slice 0)
+
+- One worker processes triggers sequentially; a slow `recall` blocks later triggers. Bounded concurrency is a follow-up.
+- Hindsight `recall` latency is dominated by its reranker (measured ~22 s historically); proactive paths are asynchronous so this is tolerable, and the preference mental model gives the harness a cheap standing-context path.
+- Calendar ingestion is an `.ics` import plus a CalDAV client library; the CalDAV connector is not yet wired to a CLI sync command.
+- Actions are `notify` and `agent_run`; calendar write-back, Home Assistant, and email remain future capabilities.
+- No rule hot-reload: restart the daemon after editing rules.

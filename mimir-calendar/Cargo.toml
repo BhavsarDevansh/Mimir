@@ -1,0 +1,23 @@
+[package]
+name = "mimir-calendar"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "iCalendar and CalDAV parsing for Mimir"
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+icalendar = { workspace = true }
+reqwest = { workspace = true }
+roxmltree = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+wiremock = { workspace = true }

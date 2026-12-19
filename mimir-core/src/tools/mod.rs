@@ -1,139 +1,149 @@
-mod builtins;
-mod cli;
-mod config;
-mod error;
-mod output;
-mod permission;
-mod registry;
+//! The tool abstraction and registry the harness gives to the LLM.
 
-pub use builtins::{EchoTool, GetCurrentTimeTool, GetWeatherTool, SearchConversationHistoryTool};
-pub use cli::{CliTool, CliToolConfig};
-pub use config::ToolsConfig;
-pub use error::ToolError;
-pub use output::ToolOutput;
-pub use output::output_to_llm_text;
-pub use permission::ToolPermission;
-pub use progress::ToolProgress;
-pub use registry::{ToolContext, ToolEntry, ToolFactory, ToolMetadata, ToolRegistry, ToolSource};
+pub mod builtins;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use thiserror::Error;
 
-mod progress;
+use crate::llm::ToolSpec;
 
-/// Convert a snake_case identifier to Title Case for display.
-///
-/// Examples: `get_current_time` → `Get Current Time`, `echo` → `Echo`.
-pub fn snake_to_title_case(s: &str) -> String {
-    s.split('_')
-        .map(|word| {
-            let mut chars = word.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Errors returned by a tool call.
+#[derive(Debug, Error)]
+pub enum ToolError {
+    /// No tool with that name is registered.
+    #[error("unknown tool: {0}")]
+    Unknown(String),
+    /// The model supplied arguments that do not fit the tool's schema.
+    #[error("invalid arguments for tool: {0}")]
+    InvalidArgs(String),
+    /// The tool ran and failed.
+    #[error("tool failed: {0}")]
+    Failed(String),
 }
 
-/// Object-safe trait for all tools (native Rust and CLI wrappers).
+/// A tool the harness can call.
 #[async_trait]
 pub trait Tool: Send + Sync {
-    /// Unique tool name.
+    /// Tool name (snake_case, unique in a registry).
     fn name(&self) -> &str;
+    /// One-line description shown to the model.
+    fn description(&self) -> &str;
+    /// JSON Schema for the arguments object.
+    fn parameters(&self) -> Value;
+    /// Execute the tool. `args` is the parsed arguments object.
+    async fn call(&self, args: Value) -> Result<String, ToolError>;
+}
 
-    /// Human-readable display name (defaults to Title Case conversion of `name()`).
-    fn display_name(&self) -> &str {
-        // Default is computed from name(); tools that want a custom label
-        // should override this method. Because the trait is object-safe,
-        // we return a static default here — the registry stores the
-        // computed display_name in ToolMetadata at registration time.
-        "Unnamed Tool"
+/// A name → tool map.
+#[derive(Clone, Default)]
+pub struct ToolRegistry {
+    tools: BTreeMap<String, Arc<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Human-readable description for the LLM.
-    fn description(&self) -> &str;
+    /// Register a tool (replacing any tool with the same name).
+    pub fn register(&mut self, tool: Arc<dyn Tool>) {
+        self.tools.insert(tool.name().to_string(), tool);
+    }
 
-    /// JSON Schema object for the tool's parameters.
-    /// Must return an object with `type: "object"`, `properties`, `required`, etc.
-    fn parameters_schema(&self) -> Value;
+    /// Look up a tool by name.
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        self.tools.get(name)
+    }
 
-    /// Default permission level for this tool.
-    fn permission(&self) -> ToolPermission;
+    /// Registered tool names, sorted.
+    pub fn names(&self) -> Vec<String> {
+        self.tools.keys().cloned().collect()
+    }
 
-    /// Execute the tool with the given JSON arguments.
-    async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError>;
+    /// Whether the registry has no tools.
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
 
-    /// Whether this tool mutates persistent state (e.g. writes facts to the
-    /// knowledge graph). Incognito turns suppress write-capable tools so that
-    /// no persistence occurs, honouring the incognito contract (issue #155).
-    /// Defaults to `false` (read-only).
-    fn is_write_tool(&self) -> bool {
-        false
+    /// Number of registered tools.
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    /// Schemas for every registered tool, sorted by name.
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.tools
+            .values()
+            .map(|tool| ToolSpec {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.parameters(),
+            })
+            .collect()
+    }
+
+    /// A registry containing only the named registered tools (unknown names
+    /// are skipped — a rule's allowlist is advisory to what is wired).
+    pub fn subset(&self, names: &[String]) -> ToolRegistry {
+        let mut out = ToolRegistry::new();
+        for name in names {
+            if let Some(tool) = self.tools.get(name) {
+                out.tools.insert(name.clone(), Arc::clone(tool));
+            }
+        }
+        out
+    }
+
+    /// Call a tool by name with parsed JSON arguments.
+    pub async fn call(&self, name: &str, args: Value) -> Result<String, ToolError> {
+        let tool = self
+            .get(name)
+            .ok_or_else(|| ToolError::Unknown(name.to_string()))?;
+        let args = if args.is_null() {
+            Value::Object(Default::default())
+        } else {
+            args
+        };
+        tool.call(args).await
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Argument helpers shared by the builtin tools
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn test_snake_to_title_case_basic() {
-        assert_eq!(snake_to_title_case("get_current_time"), "Get Current Time");
-    }
+pub(crate) fn required_str(args: &Value, key: &str) -> Result<String, ToolError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| ToolError::InvalidArgs(format!("missing required string `{key}`")))
+}
 
-    #[test]
-    fn test_snake_to_title_case_single_word() {
-        assert_eq!(snake_to_title_case("echo"), "Echo");
-    }
+pub(crate) fn optional_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
 
-    #[test]
-    fn test_snake_to_title_case_memory() {
-        assert_eq!(snake_to_title_case("memory"), "Memory");
-    }
-
-    #[test]
-    fn test_snake_to_title_case_empty() {
-        assert_eq!(snake_to_title_case(""), "");
-    }
-
-    #[test]
-    fn test_snake_to_title_case_already_capital() {
-        assert_eq!(snake_to_title_case("HTTP_client"), "HTTP Client");
-    }
-
-    #[test]
-    fn test_snake_to_title_case_consecutive_underscores() {
-        assert_eq!(snake_to_title_case("a__b"), "A  B");
-    }
-
-    #[test]
-    fn test_display_name_default() {
-        // The default display_name returns "Unnamed Tool" since it can't
-        // call self.name() in a const-like context. The registry computes
-        // the actual display name at registration time.
-        // This test just verifies the trait method exists.
-        struct DummyTool;
-        #[async_trait::async_trait]
-        impl Tool for DummyTool {
-            fn name(&self) -> &str {
-                "dummy"
-            }
-            fn description(&self) -> &str {
-                "test"
-            }
-            fn parameters_schema(&self) -> serde_json::Value {
-                serde_json::json!({"type": "object"})
-            }
-            fn permission(&self) -> ToolPermission {
-                ToolPermission::Auto
-            }
-            async fn execute(&self, _args: Value) -> Result<ToolOutput, ToolError> {
-                Ok(ToolOutput::default())
-            }
-        }
-        let tool = DummyTool;
-        assert_eq!(tool.display_name(), "Unnamed Tool");
-    }
+pub(crate) fn optional_str_vec(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }

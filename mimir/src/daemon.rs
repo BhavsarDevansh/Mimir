@@ -1,0 +1,213 @@
+//! The Mimir daemon: wires the engine, runs the trigger worker and the
+//! calendar scheduler, and serves the loopback API + Hindsight webhook
+//! receiver.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use mimir_agency::{
+    AgencyEngine, Clock, Ledger, Notifier, RuleSet, SystemClock, SystemNotifier, Trigger,
+    due_event_triggers,
+};
+use mimir_memory::{HindsightMemory, Memory};
+use tokio::sync::{mpsc, watch};
+use tracing::{info, warn};
+
+use mimir_core::Config;
+
+use crate::harness_runner::HarnessRunner;
+use crate::server::{AppState, router, warn_if_unsecured_webhook};
+
+/// Run the daemon until shutdown is requested (HTTP `/shutdown`, Ctrl-C, or
+/// SIGTERM).
+pub async fn run_daemon(config: Config) -> anyhow::Result<()> {
+    let data_dir = config.data_dir();
+    std::fs::create_dir_all(&data_dir)
+        .with_context(|| format!("creating data dir {}", data_dir.display()))?;
+
+    let memory: Arc<dyn Memory> = Arc::new(
+        HindsightMemory::new(config.hindsight_config())
+            .context("building the Hindsight memory client")?,
+    );
+    let ledger = Ledger::open(&config.ledger_path())
+        .await
+        .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
+    let rules = RuleSet::from_dir(&config.rules_dir())
+        .with_context(|| format!("loading rules from {}", config.rules_dir().display()))?;
+    info!(
+        rules = rules.len(),
+        rules_dir = %config.rules_dir().display(),
+        "rules loaded"
+    );
+    if rules.is_empty() {
+        warn!(
+            rules_dir = %config.rules_dir().display(),
+            "no rules loaded; run `mimir init` for an example rule or add .toml files"
+        );
+    }
+
+    let agent = Arc::new(
+        HarnessRunner::from_config(&config, memory.clone())
+            .map_err(|e| anyhow::anyhow!("building the agent runner: {e}"))?,
+    );
+    let notifier: Arc<dyn Notifier> = match config.daemon.notifications {
+        mimir_core::config::NotificationMode::System => Arc::new(SystemNotifier),
+        mimir_core::config::NotificationMode::Log => Arc::new(mimir_agency::LogNotifier),
+    };
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let engine = Arc::new(AgencyEngine::new(
+        memory.clone(),
+        ledger,
+        rules,
+        agent,
+        notifier,
+        clock.clone(),
+    ));
+
+    let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<Trigger>();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Recover any triggers that were inserted but never processed before the
+    // last shutdown.
+    match engine.ledger().pending_triggers().await {
+        Ok(pending) => {
+            for trigger in pending {
+                info!(trigger_id = %trigger.id, dedupe_key = %trigger.dedupe_key, "recovering pending trigger");
+                let _ = trigger_tx.send(trigger);
+            }
+        }
+        Err(e) => warn!(error = %e, "failed to load pending triggers"),
+    }
+
+    let engine_for_worker = Arc::clone(&engine);
+    let worker_handle = tokio::spawn(async move {
+        while let Some(trigger) = trigger_rx.recv().await {
+            if let Err(e) = engine_for_worker.process_trigger(&trigger).await {
+                warn!(error = %e, trigger_id = %trigger.id, "trigger processing failed");
+            }
+        }
+    });
+
+    let scheduler_handle = tokio::spawn(run_scheduler(
+        Arc::clone(&engine),
+        Arc::new(config.clone()),
+        trigger_tx.clone(),
+        shutdown_rx.clone(),
+        clock,
+    ));
+
+    let state = Arc::new(AppState {
+        engine: Arc::clone(&engine),
+        config: Arc::new(config.clone()),
+        memory,
+        trigger_tx,
+        shutdown_tx,
+    });
+    warn_if_unsecured_webhook(&config);
+
+    let listener = tokio::net::TcpListener::bind(&config.daemon.listen)
+        .await
+        .with_context(|| format!("binding {}", config.daemon.listen))?;
+    let local_addr = listener.local_addr().ok();
+    let pid = std::process::id();
+    let pid_path = config.pid_path();
+    std::fs::write(&pid_path, pid.to_string())
+        .with_context(|| format!("writing pid file {}", pid_path.display()))?;
+    info!(
+        pid,
+        addr = %local_addr.map(|a| a.to_string()).unwrap_or_else(|| config.daemon.listen.clone()),
+        bank = %config.memory.bank,
+        "Mimir daemon listening"
+    );
+
+    let app = router(state);
+    let serve_result = axum::serve(listener, app)
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
+        .await;
+
+    scheduler_handle.abort();
+    worker_handle.abort();
+    let _ = std::fs::remove_file(&pid_path);
+    serve_result.context("serving the daemon API")?;
+    info!("Mimir daemon stopped");
+    Ok(())
+}
+
+async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let mut int = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = rx.changed() => {}
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match term.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match int.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            _ = rx.changed() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+}
+
+async fn run_scheduler(
+    engine: Arc<AgencyEngine>,
+    config: Arc<Config>,
+    trigger_tx: mpsc::UnboundedSender<Trigger>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    clock: Arc<dyn Clock>,
+) {
+    let lookahead =
+        Duration::from_secs(u64::from(config.daemon.calendar_lookahead_hours.max(1)) * 3600);
+    let interval = Duration::from_secs(config.daemon.scheduler_interval_secs.max(1));
+    loop {
+        let now = clock.now();
+        match due_event_triggers(engine.ledger(), now, lookahead).await {
+            Ok(triggers) => {
+                for trigger in triggers {
+                    let event_id = match &trigger.payload {
+                        mimir_agency::TriggerPayload::EventUpcoming(p) => Some(p.event_id.clone()),
+                        _ => None,
+                    };
+                    match engine.submit_trigger(&trigger).await {
+                        Ok(inserted) => {
+                            if let Some(event_id) = event_id {
+                                if let Err(e) =
+                                    engine.ledger().mark_event_triggered(&event_id, now).await
+                                {
+                                    warn!(error = %e, "failed to mark event triggered");
+                                }
+                            }
+                            if inserted {
+                                info!(dedupe_key = %trigger.dedupe_key, "scheduler emitted trigger");
+                                let _ = trigger_tx.send(trigger);
+                            }
+                        }
+                        Err(e) => warn!(error = %e, "failed to submit scheduled trigger"),
+                    }
+                }
+            }
+            Err(e) => warn!(error = %e, "scheduler tick failed"),
+        }
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(interval) => {}
+        }
+    }
+}

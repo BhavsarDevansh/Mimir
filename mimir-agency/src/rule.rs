@@ -99,6 +99,9 @@ pub struct RuleEvidence {
     pub mental_model: Option<String>,
     /// Recall token budget (default 1000).
     pub max_tokens: Option<u32>,
+    /// Recall thoroughness: `low` (default, fastest), `mid`, or `high`.
+    /// Hindsight's reranker dominates recall latency, so `low` is the default.
+    pub budget: Option<String>,
 }
 
 /// What the policy is allowed to do.
@@ -221,6 +224,16 @@ impl Rule {
             parse_duration(cooldown).map_err(|e| {
                 AgencyError::Rule(format!("rule `{}` has invalid cooldown: {e}", self.name))
             })?;
+        }
+        if let Some(evidence) = &self.evidence {
+            if let Some(budget) = &evidence.budget {
+                if mimir_memory::hindsight::parse_budget(budget).is_none() {
+                    return Err(AgencyError::Rule(format!(
+                        "rule `{}` has invalid evidence.budget `{budget}` (use low, mid, or high)",
+                        self.name
+                    )));
+                }
+            }
         }
         if let Some(quiet) = &self.policy.quiet_hours {
             QuietHours::parse(quiet).map_err(|e| {
@@ -436,6 +449,7 @@ within = "24h"
 recall_query = "What do I know about {{title}} and travel preferences?"
 recall_tags = ["dom:travel"]
 mental_model = "preferences"
+budget = "low"
 
 [policy]
 mode = "suggest"
@@ -459,6 +473,10 @@ notify_title = "Upcoming flight: {{title}}"
         assert_eq!(rule.trigger.event_kind.as_deref(), Some("flight"));
         assert_eq!(rule.trigger.within.as_deref(), Some("24h"));
         assert_eq!(rule.cooldown_duration(), Duration::from_secs(12 * 3600));
+        assert_eq!(
+            rule.evidence.as_ref().unwrap().budget.as_deref(),
+            Some("low")
+        );
         assert_eq!(rule.policy.mode, PolicyMode::Suggest);
         assert_eq!(
             rule.evidence.as_ref().unwrap().mental_model.as_deref(),
@@ -469,6 +487,15 @@ notify_title = "Upcoming flight: {{title}}"
     #[test]
     fn rule_parsing_rejects_bad_durations() {
         let bad = SAMPLE_RULE.replace("within = \"24h\"", "within = \"bananas\"");
+        assert!(matches!(
+            RuleSet::parse_rule(&bad),
+            Err(AgencyError::Rule(_))
+        ));
+    }
+
+    #[test]
+    fn rule_parsing_rejects_bad_evidence_budget() {
+        let bad = SAMPLE_RULE.replace("budget = \"low\"", "budget = \"ultra\"");
         assert!(matches!(
             RuleSet::parse_rule(&bad),
             Err(AgencyError::Rule(_))

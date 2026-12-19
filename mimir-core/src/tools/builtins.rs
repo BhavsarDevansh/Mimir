@@ -152,7 +152,7 @@ impl Tool for MemoryRecallTool {
     }
 
     fn description(&self) -> &str {
-        "Search long-term memory for facts relevant to a query. Returns text snippets with their document ids. Optionally filter by tags (e.g. ['dom:travel'])."
+        "Search long-term memory for facts relevant to a query. Returns text snippets with their document ids. Optionally filter by tags (e.g. ['dom:travel']). Uses the fast low-budget retrieval by default; set budget to 'mid' or 'high' only if the low-budget results are insufficient."
     }
 
     fn parameters(&self) -> Value {
@@ -165,7 +165,12 @@ impl Tool for MemoryRecallTool {
                     "items": { "type": "string" },
                     "description": "Optional tag filter; results matching any tag are returned."
                 },
-                "max_tokens": { "type": "integer", "description": "Result budget (default 1200)." }
+                "max_tokens": { "type": "integer", "description": "Result budget (default 1200)." },
+                "budget": {
+                    "type": "string",
+                    "enum": ["low", "mid", "high"],
+                    "description": "Retrieval thoroughness. Defaults to 'low' (fastest)."
+                }
             },
             "required": ["query"],
             "additionalProperties": false
@@ -182,7 +187,12 @@ impl Tool for MemoryRecallTool {
             .get("max_tokens")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
-        let mut recall = RecallQuery::new(query.clone()).with_tags(tags);
+        let budget = optional_str(&args, "budget")
+            .and_then(|raw| mimir_memory::hindsight::parse_budget(&raw))
+            .unwrap_or(Budget::Low);
+        let mut recall = RecallQuery::new(query.clone())
+            .with_tags(tags)
+            .with_budget(budget);
         if let Some(max) = max_tokens {
             recall = recall.with_max_tokens(max);
         }
@@ -232,7 +242,7 @@ impl Tool for MemoryReflectTool {
     }
 
     fn description(&self) -> &str {
-        "Ask long-term memory to reflect: synthesize an answer across many memories. Slower than memory_recall; use it when a question spans the user's history or preferences."
+        "Synthesize an answer across many memories using Hindsight's reflect agent. Slow — it can take tens of seconds to minutes — so prefer memory_recall unless the question genuinely needs synthesis across the user's history or preferences."
     }
 
     fn parameters(&self) -> Value {

@@ -56,7 +56,7 @@ Triggers are inserted into the ledger with a unique `dedupe_key`; a duplicate su
 A rule is one `.toml` file in the rules directory (see `docs/rules.md` for all fields). The engine evaluates every enabled rule whose trigger selector matches:
 
 1. **Cooldown** (`rule.cooldown` against `rule_state.last_fired_at`) — skipped before any evidence work.
-2. **Evidence** — if the rule declares `evidence`, the engine runs `recall` (query template + tag filter + token budget) and reads the named `mental_model` (Hindsight's precomputed living document; cheap).
+2. **Evidence** — if the rule declares `evidence`, the engine runs `recall` (query template + tag filter + token budget + budget, default `low`) and reads the named `mental_model` (Hindsight's precomputed living document; cheap).
 3. **Score** (`mimir-agency::scoring`) — deterministic: `0.3 + 0.4*urgency + 0.2*evidence + 0.1*mental_model`, clamped to `0..=1`. Urgency bands for events: ≤2h → 1.0, ≤6h → 0.8, ≤24h → 0.5, ≤72h → 0.2, else 0.1; memory changes → 0.3. Evidence = `min(1, count/5)`.
 4. **Policy** (`mimir-agency::policy`) — order: cooldown → mode (`ignore` records an ignore) → `min_score` → quiet hours. `notify` mode downgrades to `suggest` inside quiet hours. `suggest` is the default mode.
 5. **Action** — `agent_run` (bounded harness with an allow-listed tool subset; goal and title are `{{var}}` templates over the trigger) or `notify` (fixed templates). In `suggest` mode the draft is stored as an approval and the rule's cooldown starts; in `notify` mode it is delivered immediately, the outcome is retained, and the cooldown starts.
@@ -118,9 +118,9 @@ The CLI (`mimir/src/client.rs`) is a typed client for this API. `mimir run`/`cha
 
 ## Harness and tools
 
-`mimir-core::harness::Harness` is a bounded tool loop: system prompt (role/goals only), user turn with task + context blocks, up to `max_rounds` LLM calls with tools, tool outputs fed back (unknown tools and malformed arguments return error text to the model instead of failing), a wall-clock budget, and a final tool-free call when the round budget is exhausted. Tool outputs are capped before entering the model context.
+`mimir-core::harness::Harness` is a bounded tool loop: system prompt (role/goals only), user turn with task + context blocks, up to `max_rounds` LLM calls with tools, tool outputs fed back (unknown tools and malformed arguments return error text to the model instead of failing), a wall-clock budget, and a final tool-free call when the round budget is exhausted. The wall-clock budget bounds both LLM calls and tool calls (`timeout_at`): a tool that outlives the budget is cancelled and an error is returned to the model. The same tool may be called at most `agent.max_calls_per_tool` times per run (default 3) — beyond that the model is told to answer with what it already has, which stops loops on slow memory lookups. Progress events (`ToolStarted` / `ToolFinished`) go to an optional observer — the CLI prints them to stderr and the daemon logs them — so slow memory lookups never look frozen. Tool outputs are capped before entering the model context.
 
-Builtin tools: `memory_recall`, `memory_reflect`, `memory_remember`, `get_current_time`, `get_weather` (wttr.in). Tool arguments are plain JSON Schema; the LLM client uses OpenAI-compatible function calling and keeps wire types inside `mimir-core::llm`.
+Builtin tools: `memory_recall`, `memory_reflect`, `memory_remember`, `get_current_time`, `get_weather` (wttr.in). The free-form harness and a rule with an empty `tools` list use the fast default set (`memory_recall`, `memory_remember`, `get_current_time`, `get_weather`); `memory_reflect` is opt-in because Hindsight's reflect agent can take minutes. `memory_recall` defaults to Hindsight budget `low` (~100 reranker candidates instead of ~300 at `mid`), because the local cross-encoder reranker dominates recall latency (measured 14–33 s at `mid` on this machine). Tool arguments are plain JSON Schema; the LLM client uses OpenAI-compatible function calling and keeps wire types inside `mimir-core::llm`.
 
 Daemon-triggered runs (`AgentRunner`) get the subset of tools the rule allows, the rule's rendered goal, and a context pack built from the gathered evidence plus the preference mental model content. If a rule's tool list is empty, the default tool set is used; if no listed tool is registered, the run fails clearly.
 
@@ -137,6 +137,6 @@ The CLI `run`/`chat` path uses the full registry and prepends a preference-menta
 ## Deliberate simplifications (slice 0)
 
 - One worker processes triggers sequentially; a slow `recall` blocks later triggers. Bounded concurrency is a follow-up.
-- Hindsight `recall` latency is dominated by its reranker (measured ~22 s historically); proactive paths are asynchronous so this is tolerable, and the preference mental model gives the harness a cheap standing-context path.
+- Hindsight `recall` latency is dominated by its local cross-encoder reranker (measured 14–33 s at `mid` on this machine, roughly proportional to the candidate count); Mimir defaults recall to `low` and bounds every harness run by `agent.max_seconds`, while the preference mental model gives the harness a cheap standing-context path.
 - Calendar ingestion is an `.ics` import plus `mimir calendar sync` (CalDAV sync-collection with a stored cursor; server-reported deletions are not propagated yet, and recurring events are stored as one record).
 - Actions are `notify` and `agent_run`; calendar write-back, Home Assistant, and email remain future capabilities.

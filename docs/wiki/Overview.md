@@ -74,7 +74,7 @@ mimir run "What do I know about my trip to Wellington?"
 mimir chat
 ```
 
-`mimir run` and `mimir chat` don't need the daemon. Use `mimir memory recall/reflect/remember` to search or write memory directly.
+`mimir run` and `mimir chat` don't need the daemon. A memory lookup can take several seconds (Hindsight reranks candidates locally before answering), so both print a progress line for each tool call while they wait; the whole turn is bounded by `agent.max_seconds` in the config. Use `mimir memory recall/reflect/remember` to search or write memory directly.
 
 ## Writing your own rule
 

@@ -16,8 +16,8 @@ Every command accepts `--config <path>` to override the config file.
 
 | Command | Description |
 |---|---|
-| `mimir run <task> [--context <text>]… [--verbose]` | Run one bounded harness task with the default tools and print the answer. `--verbose` prints the tool calls made to stderr. |
-| `mimir chat [--no-remember]` | Read lines from stdin and answer each with the harness. Retains the growing transcript as a `mimir:chat:<session>` document unless `--no-remember`. Exit with `exit`, `quit`, or EOF. |
+| `mimir run <task> [--context <text>]… [--verbose]` | Run one bounded harness task with the default tools and print the answer. Tool progress lines are printed to stderr while it works; `--verbose` also prints each tool call and its output preview. |
+| `mimir chat [--no-remember]` | Read lines from stdin and answer each with the harness (tool progress lines go to stderr). Retains the growing transcript as a `mimir:chat:<session>` document unless `--no-remember`. Exit with `exit`, `quit`, or EOF. |
 
 Both work without the daemon; they need only the config and Hindsight.
 

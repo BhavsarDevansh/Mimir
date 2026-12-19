@@ -17,6 +17,7 @@ recall_query = "What do I know about {{title}} and my travel preferences?"
 recall_tags = ["dom:travel"]
 mental_model = "preferences"
 max_tokens = 1000
+budget = "low"
 
 [policy]
 mode = "suggest"          # "suggest" (default), "notify", "ignore"
@@ -26,7 +27,7 @@ min_score = 0.0           # default unset (no floor)
 [action]
 type = "agent_run"        # or "notify"
 goal = "Prepare a brief for {{title}} on {{date}} at {{time}} from {{location}}."
-tools = ["memory_recall", "memory_reflect", "get_weather", "get_current_time"]
+tools = ["memory_recall", "get_weather", "get_current_time"]
 max_turns = 5
 max_seconds = 90
 notify_title = "Upcoming flight: {{title}}"
@@ -57,6 +58,7 @@ Matches triggers from Hindsight webhooks. Hindsight sends the document's tags wi
 | `recall_tags` | Tags to scope the recall to (any match). |
 | `mental_model` | Id of a Hindsight mental model to read (cheap, precomputed). Its content is added to the agent-run context. |
 | `max_tokens` | Recall result budget (default 1000). |
+| `budget` | Recall thoroughness: `low` (default, fastest), `mid`, or `high`. Hindsight's reranker dominates recall latency, so `low` is the default. |
 
 ## Scoring and policy
 
@@ -78,7 +80,7 @@ Ignored and skipped decisions are still audited in `mimir decisions`.
 
 ### `type = "agent_run"`
 
-Runs the bounded harness with the rendered `goal`, the gathered evidence and mental model as context, and only the tools named in `tools` (empty = the default tool set). Available tools: `memory_recall`, `memory_reflect`, `memory_remember`, `get_current_time`, `get_weather`.
+Runs the bounded harness with the rendered `goal`, the gathered evidence and mental model as context, and only the tools named in `tools` (empty = the default tool set). The default tool set is `memory_recall`, `memory_remember`, `get_current_time`, `get_weather`. `memory_reflect` is available but opt-in (name it in `tools`) because Hindsight's reflect agent can take minutes; `memory_recall` uses the fast low-budget retrieval unless the rule sets `evidence.budget`.
 
 - `max_turns` overrides the harness round budget.
 - `max_seconds` overrides the wall-clock budget.

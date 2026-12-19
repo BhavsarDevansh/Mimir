@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use mimir_agency::{AgencyError, AgentRunOutput, AgentRunRequest, AgentRunner};
 use mimir_core::config::Config;
 use mimir_core::harness::{
-    DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig, HarnessRequest, default_tool_names,
+    DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig, HarnessEvent, HarnessRequest, default_tool_names,
 };
 use mimir_core::llm::LlmClient;
 use mimir_core::tools::ToolRegistry;
@@ -30,6 +30,7 @@ impl HarnessRunner {
         let harness_config = HarnessConfig {
             max_rounds: config.agent.max_rounds,
             max_seconds: config.agent.max_seconds,
+            max_calls_per_tool: config.agent.max_calls_per_tool,
             system_prompt: config
                 .agent
                 .system_prompt
@@ -89,8 +90,28 @@ impl AgentRunner for HarnessRunner {
                     .unwrap_or(self.config.max_seconds)
                     .max(1),
                 system_prompt: self.config.system_prompt.clone(),
+                ..self.config.clone()
             },
         );
+        let harness = harness.with_observer(Arc::new(|event: HarnessEvent| match event {
+            HarnessEvent::ToolStarted {
+                round,
+                name,
+                arguments,
+            } => {
+                let preview: String = arguments.chars().take(120).collect();
+                tracing::info!(round, tool = %name, args = %preview, "agent tool started");
+            }
+            HarnessEvent::ToolFinished {
+                round,
+                name,
+                duration_ms,
+                is_error,
+                ..
+            } => {
+                tracing::info!(round, tool = %name, duration_ms, is_error, "agent tool finished");
+            }
+        }));
         let outcome = harness
             .run(HarnessRequest {
                 task: request.goal,

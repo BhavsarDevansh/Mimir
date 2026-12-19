@@ -115,6 +115,9 @@ pub struct AgentConfig {
     pub max_rounds: u8,
     /// Wall-clock budget per harness run, in seconds.
     pub max_seconds: u64,
+    /// Maximum calls to the same tool per run (0 = unlimited). Guards
+    /// against a model looping on a slow tool.
+    pub max_calls_per_tool: u8,
     /// Optional system prompt override.
     pub system_prompt: Option<String>,
 }
@@ -124,6 +127,7 @@ impl Default for AgentConfig {
         Self {
             max_rounds: 6,
             max_seconds: 120,
+            max_calls_per_tool: 3,
             system_prompt: None,
         }
     }
@@ -312,6 +316,7 @@ pub fn example_config_toml() -> &'static str {
 base_url = "https://api.openai.com/v1"
 api_key = ""
 model = "gpt-4o-mini"
+# Must not exceed the model's maximum output tokens (provider-specific).
 max_tokens = 1024
 timeout_secs = 120
 
@@ -324,6 +329,7 @@ timeout_secs = 120
 [agent]
 max_rounds = 6
 max_seconds = 120
+max_calls_per_tool = 3
 
 [daemon]
 listen = "127.0.0.1:7777"

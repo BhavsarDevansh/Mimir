@@ -119,10 +119,17 @@ mimir stop
 base_url = "https://api.openai.com/v1"
 api_key = ""
 model = "gpt-4o-mini"
+# Must not exceed the model's maximum output tokens (provider-specific).
+max_tokens = 1024
 
 [memory]
 hindsight_url = "http://127.0.0.1:8888"
 bank = "devansh"
+
+[agent]
+max_rounds = 6
+max_seconds = 120
+max_calls_per_tool = 3
 
 [daemon]
 listen = "127.0.0.1:7777"

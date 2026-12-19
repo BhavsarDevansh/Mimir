@@ -10,7 +10,7 @@
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
-use mimir_memory::{Evidence, Memory, MentalModel, RecallQuery};
+use mimir_memory::{Budget, Evidence, Memory, MentalModel, RecallQuery};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -302,9 +302,15 @@ impl AgencyEngine {
                 Some(template) => render_template(template, &vars),
                 None => trigger.summary(),
             };
+            let budget = evidence_cfg
+                .budget
+                .as_deref()
+                .and_then(mimir_memory::hindsight::parse_budget)
+                .unwrap_or(Budget::Low);
             let mut recall = RecallQuery::new(query_text)
                 .with_tags(evidence_cfg.recall_tags.clone())
-                .with_max_tokens(evidence_cfg.max_tokens.unwrap_or(1000));
+                .with_max_tokens(evidence_cfg.max_tokens.unwrap_or(1000))
+                .with_budget(budget);
             recall.query_timestamp = Some(now);
             evidence = self.memory.recall(recall).await?;
         }

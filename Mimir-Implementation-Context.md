@@ -36,4 +36,4 @@ calendar `.ics` → typed `CalendarEvent` + Hindsight document (same stable id) 
 - CalDAV deletion propagation and recurring-event expansion (sync currently ignores server deletions and stores one record per VEVENT).
 - Additional deliver actions: calendar write-back, Home Assistant, email draft.
 - Richer webhook-driven standing rules (currently tag-subscription `memory_changed`).
-- Hindsight reranker tuning for faster recall on the harness path.
+- Hindsight reranker tuning for faster recall (recall defaults to budget `low`; the local cross-encoder still takes seconds per call, and the harness caps repeated tool calls at 3 and bounds every run with `max_seconds`).

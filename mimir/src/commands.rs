@@ -10,7 +10,9 @@ use chrono::{DateTime, Utc};
 use mimir_agency::{Approval, CalendarEvent, DecisionRecord, Ledger, Rule, RuleSet, Trigger};
 use mimir_calendar::{CalDavAuth, CalDavClient, parse_icalendar};
 use mimir_core::config::{Config, example_config_toml};
-use mimir_core::harness::{DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig, HarnessRequest};
+use mimir_core::harness::{
+    DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig, HarnessEvent, HarnessRequest, default_tool_names,
+};
 use mimir_core::llm::LlmClient;
 use mimir_core::tools::builtins::default_registry;
 use mimir_memory::conventions::{document_id, tag};
@@ -57,7 +59,7 @@ quiet_hours = "22:00-07:00"
 [action]
 type = "agent_run"
 goal = "Prepare a short, practical brief for the upcoming flight {{title}} on {{date}} at {{time}} from {{location}}. Check the weather at the destination if you can, and note anything from memory that matters for this trip."
-tools = ["memory_recall", "memory_reflect", "get_weather", "get_current_time"]
+tools = ["memory_recall", "get_weather", "get_current_time"]
 max_turns = 5
 max_seconds = 90
 notify_title = "Upcoming flight: {{title}}"
@@ -101,22 +103,52 @@ fn parse_tags(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-fn build_harness(config: &Config, memory: Arc<dyn Memory>) -> Result<Harness> {
+fn build_harness(config: &Config, memory: Arc<dyn Memory>, progress: bool) -> Result<Harness> {
     let llm = Arc::new(LlmClient::new(&config.llm).context("building the LLM client")?);
-    let tools = Arc::new(default_registry(memory));
-    Ok(Harness::new(
+    // The free-form harness uses the fast default tool set (memory_reflect is
+    // an opt-in tool for rules that explicitly ask for it, since Hindsight's
+    // reflect agent can take minutes).
+    let full = default_registry(memory);
+    let tools = Arc::new(full.subset(&default_tool_names()));
+    let harness = Harness::new(
         llm,
         tools,
         HarnessConfig {
             max_rounds: config.agent.max_rounds.max(1),
             max_seconds: config.agent.max_seconds.max(1),
+            max_calls_per_tool: config.agent.max_calls_per_tool,
             system_prompt: config
                 .agent
                 .system_prompt
                 .clone()
                 .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
         },
-    ))
+    );
+    if !progress {
+        return Ok(harness);
+    }
+    Ok(
+        harness.with_observer(Arc::new(|event: HarnessEvent| match event {
+            HarnessEvent::ToolStarted {
+                name, arguments, ..
+            } => {
+                let preview: String = arguments.chars().take(120).collect();
+                eprintln!("  · {name}({preview}) …");
+            }
+            HarnessEvent::ToolFinished {
+                name,
+                duration_ms,
+                is_error,
+                ..
+            } => {
+                let secs = duration_ms as f64 / 1000.0;
+                eprintln!(
+                    "    ← {name} {} in {secs:.1}s",
+                    if is_error { "failed" } else { "done" }
+                );
+            }
+        })),
+    )
 }
 
 /// Fetch the user's preference mental model as a context block, if present.
@@ -362,7 +394,7 @@ async fn cmd_run(
 ) -> Result<()> {
     let (config, _) = load_config(config_arg)?;
     let memory = memory_from_config(&config)?;
-    let harness = build_harness(&config, memory.clone())?;
+    let harness = build_harness(&config, memory.clone(), true)?;
     let mut context_blocks = context;
     if let Some(pref) = preference_context(&memory).await {
         context_blocks.insert(0, pref);
@@ -393,7 +425,7 @@ async fn cmd_run(
 async fn cmd_chat(config_arg: Option<&PathBuf>, no_remember: bool) -> Result<()> {
     let (config, _) = load_config(config_arg)?;
     let memory = memory_from_config(&config)?;
-    let harness = build_harness(&config, memory.clone())?;
+    let harness = build_harness(&config, memory.clone(), true)?;
     let session_id = Uuid::new_v4().to_string();
     let mut transcript: Vec<(String, String)> = Vec::new();
     println!("Mimir chat — type a message, `exit` or EOF to quit.");

@@ -103,6 +103,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: HooksCommand,
     },
+    /// Reload rules from the rules directory without restarting the daemon.
+    Reload {
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check configuration, rules, Hindsight connectivity, and the daemon.
     Doctor {
         /// Print raw JSON.

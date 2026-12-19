@@ -52,6 +52,7 @@ Both work without the daemon; they need only the config and Hindsight.
 | `mimir hooks list [--json]` | List the bank's registered webhooks. |
 | `mimir hooks remove <id>` | Delete a webhook from the bank. |
 | `mimir doctor [--json]` | Check config, rules, Hindsight `/health`, LLM config, and daemon status. Exits non-zero if a critical check fails. |
+| `mimir reload [--json]` | Re-read the rules directory in the running daemon without restarting (`POST /reload`; SIGHUP does the same). |
 
 ## Calendar and audit
 

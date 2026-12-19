@@ -163,6 +163,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Commands::Memory { command } => cmd_memory(config_arg.as_ref(), command).await,
         Commands::Calendar { command } => cmd_calendar(config_arg.as_ref(), command).await,
         Commands::Hooks { command } => cmd_hooks(config_arg.as_ref(), command).await,
+        Commands::Reload { json } => cmd_reload(config_arg.as_ref(), json).await,
         Commands::Doctor { json } => cmd_doctor(config_arg.as_ref(), json).await,
         Commands::Events { json } => cmd_events(config_arg.as_ref(), json).await,
         Commands::Decisions { limit, json } => {
@@ -985,6 +986,22 @@ async fn cmd_hooks(config_arg: Option<&PathBuf>, command: HooksCommand) -> Resul
             Ok(())
         }
     }
+}
+
+async fn cmd_reload(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let client = client_from_config(&config)?;
+    let result = client.reload().await.context("reloading rules")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!(
+            "Reloaded {} rule(s) from {}.",
+            result["rules"],
+            config.rules_dir().display()
+        );
+    }
+    Ok(())
 }
 
 async fn cmd_doctor(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {

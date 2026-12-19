@@ -643,3 +643,48 @@ END:VCALENDAR</cal:calendar-data>
     let stop = run_mimir(&config, &["stop"]).await;
     assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_command_loads_a_new_rule_file() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+
+    let out = run_mimir(&config, &["init"]).await;
+    assert!(out.status.success(), "init failed: {}", stderr(&out));
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+
+    // Add a second rule file and reload without restarting the daemon.
+    let watch_rule = r#"
+name = "memory.watch"
+[trigger]
+kind = "memory_changed"
+tags = ["dom:travel"]
+[policy]
+mode = "notify"
+[action]
+type = "notify"
+title = "New travel memory"
+body = "{{summary}}"
+"#;
+    std::fs::write(
+        dir.path().join("rules").join("memory_watch.toml"),
+        watch_rule,
+    )
+    .unwrap();
+    let out = run_mimir(&config, &["reload", "--json"]).await;
+    assert!(out.status.success(), "reload failed: {}", stderr(&out));
+    let body = json_output(&out).await;
+    assert_eq!(body["rules"], 2);
+
+    let out = run_mimir(&config, &["status", "--json"]).await;
+    let status = json_output(&out).await;
+    assert_eq!(status["rules"], 2);
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}

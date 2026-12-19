@@ -34,7 +34,6 @@ calendar `.ics` → typed `CalendarEvent` + Hindsight document (same stable id) 
 
 - Bounded concurrency for the trigger worker (currently sequential).
 - CalDAV deletion propagation and recurring-event expansion (sync currently ignores server deletions and stores one record per VEVENT).
-- Rule hot-reload on file change.
 - Additional deliver actions: calendar write-back, Home Assistant, email draft.
 - Richer webhook-driven standing rules (currently tag-subscription `memory_changed`).
 - Hindsight reranker tuning for faster recall on the harness path.

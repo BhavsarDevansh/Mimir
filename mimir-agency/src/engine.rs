@@ -7,7 +7,7 @@
 //! records why it did nothing. Every decision is persisted with its evidence
 //! ids; approval/rejection is retained back into memory as feedback.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 use mimir_memory::{Evidence, Memory, MentalModel, RecallQuery};
@@ -89,7 +89,7 @@ impl DecisionOutcome {
 pub struct AgencyEngine {
     memory: Arc<dyn Memory>,
     ledger: Ledger,
-    rules: RuleSet,
+    rules: RwLock<RuleSet>,
     agent: Arc<dyn AgentRunner>,
     notifier: Arc<dyn Notifier>,
     clock: Arc<dyn Clock>,
@@ -108,7 +108,7 @@ impl AgencyEngine {
         Self {
             memory,
             ledger,
-            rules,
+            rules: RwLock::new(rules),
             agent,
             notifier,
             clock,
@@ -120,9 +120,21 @@ impl AgencyEngine {
         &self.ledger
     }
 
-    /// The loaded rule set.
-    pub fn rules(&self) -> &RuleSet {
-        &self.rules
+    /// Run `f` over the current rule set (brief read lock, never held across
+    /// an await).
+    fn with_rules<T>(&self, f: impl FnOnce(&RuleSet) -> T) -> T {
+        let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    /// Number of rules currently loaded.
+    pub fn rule_count(&self) -> usize {
+        self.with_rules(|rules| rules.len())
+    }
+
+    /// Replace the loaded rule set (used by rule reload).
+    pub fn replace_rules(&self, rules: RuleSet) {
+        *self.rules.write().unwrap_or_else(|e| e.into_inner()) = rules;
     }
 
     /// The memory backend.
@@ -145,9 +157,10 @@ impl AgencyEngine {
         trigger: &Trigger,
     ) -> Result<Vec<DecisionRecord>, AgencyError> {
         let now = self.clock.now();
-        let matching: Vec<&Rule> = self.rules.matching(trigger, now);
+        let matching: Vec<Rule> =
+            self.with_rules(|rules| rules.matching(trigger, now).into_iter().cloned().collect());
         let mut records = Vec::with_capacity(matching.len());
-        for rule in matching {
+        for rule in &matching {
             let record = self.evaluate_rule(rule, trigger, now).await?;
             self.ledger.record_decision(&record).await?;
             info!(
@@ -878,6 +891,18 @@ body = "Starts {{time}} from {{location}}."
         fx.engine.submit_trigger(&trigger).await.unwrap();
         let records = fx.engine.process_trigger(&trigger).await.unwrap();
         assert_eq!(records[0].outcome, "ignored");
+    }
+
+    #[tokio::test]
+    async fn replace_rules_swaps_the_active_rules() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Brief.")).await;
+        assert_eq!(fx.engine.rule_count(), 1);
+        fx.engine.replace_rules(RuleSet::default());
+        assert_eq!(fx.engine.rule_count(), 0);
+        let trigger = flight_trigger(5);
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert!(records.is_empty());
     }
 
     #[tokio::test]

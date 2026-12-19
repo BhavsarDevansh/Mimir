@@ -97,6 +97,33 @@ pub async fn run_daemon(config: Config) -> anyhow::Result<()> {
         clock,
     ));
 
+    // Reload rules on SIGHUP (Unix), mirroring the `POST /reload` route.
+    #[cfg(unix)]
+    {
+        let engine = Arc::clone(&engine);
+        let rules_dir = config.rules_dir();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut hup = match signal(SignalKind::hangup()) {
+                Ok(hup) => hup,
+                Err(e) => {
+                    warn!(error = %e, "could not install the SIGHUP handler");
+                    return;
+                }
+            };
+            while hup.recv().await.is_some() {
+                match RuleSet::from_dir(&rules_dir) {
+                    Ok(rules) => {
+                        let count = rules.len();
+                        engine.replace_rules(rules);
+                        info!(rules = count, "rules reloaded on SIGHUP");
+                    }
+                    Err(e) => warn!(error = %e, "rule reload failed"),
+                }
+            }
+        });
+    }
+
     let state = Arc::new(AppState {
         engine: Arc::clone(&engine),
         config: Arc::new(config.clone()),

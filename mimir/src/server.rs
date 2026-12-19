@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use mimir_agency::webhook::{HindsightWebhookEvent, verify_signature};
-use mimir_agency::{AgencyError, CalendarEvent, Trigger};
+use mimir_agency::{AgencyError, CalendarEvent, RuleSet, Trigger};
 use mimir_memory::Memory;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -86,6 +86,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/events", get(events))
         .route("/decisions", get(decisions))
         .route("/trigger", post(submit_trigger))
+        .route("/reload", post(reload_rules))
         .route("/hooks/hindsight", post(hindsight_webhook))
         .with_state(state)
 }
@@ -98,7 +99,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiEr
         "bank": state.config.memory.bank,
         "hindsight_url": state.config.memory.hindsight_url,
         "listen": state.config.daemon.listen,
-        "rules": state.engine.rules().len(),
+        "rules": state.engine.rule_count(),
         "pending_approvals": pending,
     })))
 }
@@ -112,6 +113,19 @@ async fn shutdown(State(state): State<Arc<AppState>>) -> Json<Value> {
 struct InboxQuery {
     all: Option<bool>,
     limit: Option<u32>,
+}
+
+async fn reload_rules(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let rules = RuleSet::from_dir(&state.config.rules_dir()).map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("could not load rules: {e}"),
+        )
+    })?;
+    let count = rules.len();
+    state.engine.replace_rules(rules);
+    info!(rules = count, "rules reloaded");
+    Ok(Json(json!({ "ok": true, "rules": count })))
 }
 
 async fn inbox(
@@ -354,6 +368,7 @@ body = "{{summary}}"
         memory: Arc<FakeMemory>,
         notifier: Arc<RecordingNotifier>,
         shutdown_rx: watch::Receiver<bool>,
+        rules_dir: tempfile::TempDir,
     }
 
     async fn test_rig(secret: Option<&str>, include_memory_rule: bool) -> TestRig {
@@ -391,10 +406,15 @@ body = "{{summary}}"
                 let _ = worker_engine.process_trigger(&trigger).await;
             }
         });
+        let rules_dir = tempfile::tempdir().unwrap();
         let config = Config {
             daemon: mimir_core::config::DaemonConfig {
                 listen: "127.0.0.1:0".into(),
                 webhook_secret: secret.map(str::to_string),
+                ..Default::default()
+            },
+            paths: mimir_core::config::PathsConfig {
+                rules_dir: Some(rules_dir.path().to_path_buf()),
                 ..Default::default()
             },
             ..Default::default()
@@ -411,6 +431,7 @@ body = "{{summary}}"
             memory,
             notifier,
             shutdown_rx,
+            rules_dir,
         }
     }
 
@@ -715,6 +736,20 @@ body = "{{summary}}"
             .unwrap();
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn reload_loads_new_rules_from_the_rules_dir() {
+        let rig = test_rig(None, false).await;
+        std::fs::write(rig.rules_dir.path().join("flight_prep.toml"), RULE).unwrap();
+        std::fs::write(rig.rules_dir.path().join("memory_watch.toml"), MEMORY_RULE).unwrap();
+        let app = router(rig.state);
+        let (status, body) = call(&app, "POST", "/reload", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["rules"], 2);
+        let (status, status_body) = call(&app, "GET", "/status", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status_body["rules"], 2);
     }
 
     #[tokio::test]

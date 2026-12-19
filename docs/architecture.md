@@ -111,6 +111,7 @@ Loopback HTTP on `daemon.listen` (default `127.0.0.1:7777`), no auth beyond loop
 | `GET /events` | Stored calendar events. |
 | `GET /decisions?limit=N` | Audit log with evidence. |
 | `POST /trigger` | Submit a trigger JSON (manual/testing). |
+| `POST /reload` | Re-read the rules directory and swap the active rule set (also on SIGHUP). Invalid TOML is rejected and the working rules stay in place. |
 | `POST /hooks/hindsight` | Webhook receiver (above). |
 
 The CLI (`mimir/src/client.rs`) is a typed client for this API. `mimir run`/`chat`/`memory`/`rules`/`calendar parse` talk to Hindsight and the config directly without needing the daemon.
@@ -139,4 +140,3 @@ The CLI `run`/`chat` path uses the full registry and prepends a preference-menta
 - Hindsight `recall` latency is dominated by its reranker (measured ~22 s historically); proactive paths are asynchronous so this is tolerable, and the preference mental model gives the harness a cheap standing-context path.
 - Calendar ingestion is an `.ics` import plus `mimir calendar sync` (CalDAV sync-collection with a stored cursor; server-reported deletions are not propagated yet, and recurring events are stored as one record).
 - Actions are `notify` and `agent_run`; calendar write-back, Home Assistant, and email remain future capabilities.
-- No rule hot-reload: restart the daemon after editing rules.

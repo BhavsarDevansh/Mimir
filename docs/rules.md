@@ -105,6 +105,10 @@ For `event_upcoming`: `title`, `date` (e.g. `Sunday 20 December 2026`), `time` (
 
 For `memory_changed`: `event`, `document_id`, `summary`, `trigger_id`, `rule_name`, `dedupe_key`.
 
+## Reloading
+
+After editing rule files, run `mimir reload` (or send SIGHUP to the daemon). `POST /reload` re-reads the rules directory and swaps the active set; invalid TOML is rejected without replacing the working set.
+
 ## Minimal memory watcher
 
 ```toml

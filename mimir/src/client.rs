@@ -169,6 +169,12 @@ impl DaemonClient {
             .map_err(|e| ClientError::Decode(e.to_string()))
     }
 
+    /// `POST /reload` — reload rules from the rules directory.
+    pub async fn reload(&self) -> Result<Value, ClientError> {
+        self.request_json(reqwest::Method::POST, "/reload", None)
+            .await
+    }
+
     /// `POST /trigger`.
     pub async fn trigger(&self, trigger: &Trigger) -> Result<Value, ClientError> {
         self.request_json(

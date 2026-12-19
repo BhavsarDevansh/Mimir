@@ -19,12 +19,14 @@
 
 #![deny(unsafe_code)]
 
+pub mod admin;
 pub mod conventions;
 pub mod fake;
 pub mod hindsight;
 pub mod memory;
 pub mod types;
 
+pub use admin::{HindsightAdmin, WebhookRegistration};
 pub use fake::FakeMemory;
 pub use hindsight::{HindsightConfig, HindsightMemory};
 pub use memory::Memory;

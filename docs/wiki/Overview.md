@@ -36,10 +36,13 @@ The daemon stays in the background. Its log is `<data_dir>/mimir.log`.
 
 ## A journey: the upcoming flight
 
-Import a calendar file:
+Import a calendar file, or sync a CalDAV calendar:
 
 ```bash
 mimir calendar import trip.ics
+# or, incrementally, with the password in an environment variable:
+CALDAV_PW=… mimir calendar sync --url https://caldav.example.com/cal/ \
+  --username me@example.com --password-env CALDAV_PW --account personal
 ```
 
 For every event in the file Mimir keeps two things: a memory document (what the event is, where, who, when) and a small typed record so the scheduler can notice the event approaching.
@@ -92,6 +95,7 @@ Because one bank is shared, Mimir is strict about what it writes: prose that rea
 ## Troubleshooting
 
 - **`mimir status` says the daemon is not running.** Check `<data_dir>/mimir.log`; make sure Hindsight is up (`curl http://127.0.0.1:8888/health`).
+- **Webhooks aren't arriving.** Run `mimir hooks list` to check the registration, make sure `daemon.webhook_secret` matches, and confirm the daemon is running (`mimir doctor` checks config, rules, Hindsight, LLM config, and the daemon in one go).
 - **A suggestion never appears.** Confirm the rule file loads (`mimir rules list`), the event is within the look-ahead window (`mimir events`), and look at `mimir decisions` — a matching rule that ignored or skipped always leaves a record explaining why.
 - **`mimir calendar import` fails.** If Hindsight is unreachable the import stops before storing anything, so you can safely retry once it is back.
 - **Recall is slow.** Hindsight's reranker dominates recall latency. The daemon is asynchronous so this mostly affects the first suggestion after a trigger; precomputed mental models keep the harness's standing context fast.

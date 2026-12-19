@@ -7,14 +7,15 @@
 
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn free_port() -> u16 {
@@ -23,13 +24,16 @@ fn free_port() -> u16 {
 }
 
 async fn run_mimir(config: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_mimir"))
-        .arg("--config")
-        .arg(config)
-        .args(args)
-        .output()
-        .await
-        .expect("run mimir")
+    run_mimir_env(config, args, &[]).await
+}
+
+async fn run_mimir_env(config: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mimir"));
+    command.arg("--config").arg(config).args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().await.expect("run mimir")
 }
 
 fn stdout(output: &Output) -> String {
@@ -103,6 +107,15 @@ async fn mount_backend(server: &MockServer) {
 }
 
 fn write_config(dir: &TempDir, server_uri: &str, port: u16) -> std::path::PathBuf {
+    write_config_with(dir, server_uri, port, "")
+}
+
+fn write_config_with(
+    dir: &TempDir,
+    server_uri: &str,
+    port: u16,
+    daemon_extra: &str,
+) -> std::path::PathBuf {
     let config_path = dir.path().join("config.toml");
     let data_dir = dir.path().join("data");
     let rules_dir = dir.path().join("rules");
@@ -129,6 +142,7 @@ listen = "127.0.0.1:{port}"
 calendar_lookahead_hours = 24
 scheduler_interval_secs = 1
 notifications = "log"
+{daemon_extra}
 
 [paths]
 data_dir = "{}"
@@ -349,4 +363,283 @@ async fn cli_memory_commands_talk_to_hindsight() {
     let items = recalled.as_array().expect("recall JSON array");
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["id"], "mem-1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_cli_run_and_chat_use_the_mock_llm() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+
+    // One-shot run.
+    let out = run_mimir(&config, &["run", "What should I pack?", "--verbose"]).await;
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+    assert!(stdout(&out).contains("raincoat"), "{}", stdout(&out));
+    assert!(stderr(&out).contains("rounds: 1"), "{}", stderr(&out));
+
+    // Chat over piped stdin.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mimir"))
+        .arg("--config")
+        .arg(&config)
+        .args(["chat", "--no-remember"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mimir chat");
+    {
+        let mut stdin = child.stdin.take().expect("chat stdin");
+        stdin.write_all(b"hello there\nexit\n").await.unwrap();
+    }
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success(), "chat failed: {}", stderr(&output));
+    let chat_stdout = stdout(&output);
+    assert!(chat_stdout.contains("Mimir chat"), "{chat_stdout}");
+    assert!(chat_stdout.contains("raincoat"), "{chat_stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hooks_cli_manages_hindsight_webhooks() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/default/banks/devansh/webhooks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "wh-1",
+            "bank_id": "devansh",
+            "url": "http://127.0.0.1:7777/hooks/hindsight",
+            "event_types": ["retain.completed", "consolidation.completed", "memory_defense.triggered"],
+            "enabled": true
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/default/banks/devansh/webhooks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "id": "wh-1",
+                "url": "http://127.0.0.1:7777/hooks/hindsight",
+                "event_types": ["retain.completed"],
+                "enabled": true
+            }],
+            "total": 1,
+            "limit": 100,
+            "offset": 0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/v1/default/banks/devansh/webhooks/wh-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"success": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config_with(&dir, &server.uri(), port, "webhook_secret = \"s3cret\"");
+
+    // register
+    let out = run_mimir(&config, &["hooks", "register", "--json"]).await;
+    assert!(
+        out.status.success(),
+        "hooks register failed: {}",
+        stderr(&out)
+    );
+    let registration = json_output(&out).await;
+    assert_eq!(registration["id"], "wh-1");
+    let requests = server.received_requests().await.unwrap_or_default();
+    let register_body = requests
+        .iter()
+        .find(|r| {
+            r.method.as_str() == "POST" && r.url.path() == "/v1/default/banks/devansh/webhooks"
+        })
+        .expect("register POST was sent");
+    let body: Value = serde_json::from_slice(&register_body.body).unwrap();
+    assert_eq!(
+        body["url"],
+        format!("http://127.0.0.1:{port}/hooks/hindsight")
+    );
+    assert_eq!(body["secret"], "s3cret");
+    assert_eq!(body["event_types"].as_array().unwrap().len(), 3);
+
+    // list
+    let out = run_mimir(&config, &["hooks", "list"]).await;
+    assert!(out.status.success(), "hooks list failed: {}", stderr(&out));
+    assert!(stdout(&out).contains("wh-1"));
+
+    // remove
+    let out = run_mimir(&config, &["hooks", "remove", "wh-1"]).await;
+    assert!(
+        out.status.success(),
+        "hooks remove failed: {}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("Removed webhook wh-1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hooks_register_requires_a_secret() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir, &server.uri(), free_port());
+    let out = run_mimir(&config, &["hooks", "register"]).await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no webhook secret"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_reports_all_checks() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "healthy"})))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir, &server.uri(), free_port());
+    let out = run_mimir(&config, &["doctor", "--json"]).await;
+    assert!(out.status.success(), "doctor failed: {}", stderr(&out));
+    let checks = json_output(&out).await;
+    let checks = checks.as_array().expect("doctor JSON array");
+    let names: Vec<&str> = checks
+        .iter()
+        .map(|c| c["check"].as_str().unwrap_or_default())
+        .collect();
+    assert!(names.contains(&"config"));
+    assert!(names.contains(&"rules"));
+    assert!(names.contains(&"hindsight"));
+    assert!(names.contains(&"llm"));
+    assert!(names.contains(&"daemon"));
+    for check in checks {
+        assert_eq!(check["ok"], true, "check failed: {check}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_fails_when_hindsight_is_unhealthy() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("database down"))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir, &server.uri(), free_port());
+    let out = run_mimir(&config, &["doctor"]).await;
+    assert!(!out.status.success());
+    assert!(
+        stdout(&out).contains("[fail] hindsight"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caldav_sync_imports_incrementally_using_a_stored_cursor() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+
+    let full_body = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/cal/e1.ics</d:href>
+    <d:propstat><d:prop><d:getetag>"etag-1"</d:getetag>
+    <cal:calendar-data>BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:e1@example.com
+SUMMARY:Flight NZ123 to Wellington
+DTSTART:20261225T090000Z
+LOCATION:Auckland Airport
+END:VEVENT
+END:VCALENDAR</cal:calendar-data>
+    </d:prop></d:propstat>
+  </d:response>
+  <d:sync-token>tok-1</d:sync-token>
+</d:multistatus>"#;
+    Mock::given(method("REPORT"))
+        .and(path("/cal/"))
+        .and(body_string_contains("<d:sync-token/>"))
+        .respond_with(ResponseTemplate::new(207).set_body_string(full_body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("REPORT"))
+        .and(path("/cal/"))
+        .and(body_string_contains("<d:sync-token>tok-1</d:sync-token>"))
+        .respond_with(ResponseTemplate::new(207).set_body_string(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+  <d:sync-token>tok-2</d:sync-token>
+</d:multistatus>"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+    let caldav_url = format!("{}/cal/", server.uri());
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+
+    let sync_args = [
+        "calendar",
+        "sync",
+        "--url",
+        &caldav_url,
+        "--username",
+        "me@example.com",
+        "--password-env",
+        "CAL_TEST_PW",
+        "--account",
+        "personal",
+    ];
+    let first = run_mimir_env(&config, &sync_args, &[("CAL_TEST_PW", "app-password")]).await;
+    assert!(first.status.success(), "sync failed: {}", stderr(&first));
+    assert!(
+        stdout(&first).contains("imported 1 event(s)"),
+        "{}",
+        stdout(&first)
+    );
+
+    let out = run_mimir(&config, &["events", "--json"]).await;
+    let events = json_output(&out).await;
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    assert_eq!(events[0]["title"], "Flight NZ123 to Wellington");
+    assert_eq!(events[0]["account"], "personal");
+    assert_eq!(events[0]["id"], "calendar:personal:e1@example.com");
+
+    // Second sync sends the stored cursor and imports nothing new.
+    let second = run_mimir_env(&config, &sync_args, &[("CAL_TEST_PW", "app-password")]).await;
+    assert!(
+        second.status.success(),
+        "second sync failed: {}",
+        stderr(&second)
+    );
+    assert!(
+        stdout(&second).contains("Synced 0 changed resource(s): imported 0 event(s)"),
+        "{}",
+        stdout(&second)
+    );
+
+    // A missing password env var is a clear error.
+    let missing = run_mimir(&config, &sync_args).await;
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("CAL_TEST_PW"),
+        "{}",
+        stderr(&missing)
+    );
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
 }

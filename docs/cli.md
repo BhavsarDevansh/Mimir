@@ -44,10 +44,20 @@ Both work without the daemon; they need only the config and Hindsight.
 | `mimir memory reflect <query> [--tags a,b] [--json]` | Ask Hindsight to synthesize an answer. |
 | `mimir memory remember <content> [--tags a,b] [--document-id id] [--context text] [--wait] [--json]` | Retain a document (default id `mimir:harness:<uuid>`, tag `src:mimir`). `--wait` waits for extraction. |
 
+## Hooks and diagnostics
+
+| Command | Description |
+|---|---|
+| `mimir hooks register [--url url] [--secret s] [--event type]… [--json]` | Register Mimir's webhook receiver on the Hindsight bank (`--url` defaults to `http://<daemon.listen>/hooks/hindsight`; the secret defaults to `daemon.webhook_secret` and is required). |
+| `mimir hooks list [--json]` | List the bank's registered webhooks. |
+| `mimir hooks remove <id>` | Delete a webhook from the bank. |
+| `mimir doctor [--json]` | Check config, rules, Hindsight `/health`, LLM config, and daemon status. Exits non-zero if a critical check fails. |
+
 ## Calendar and audit
 
 | Command | Description |
 |---|---|
+| `mimir calendar sync --url <caldav-url> (--username u --password-env VAR \| --token-env VAR) [--account default] [--full]` | Run a CalDAV sync-collection (incremental via a per-account sync token stored in the ledger; `--full` ignores it), retain/import the changed events via the daemon. Credentials are read from environment variables. |
 | `mimir calendar import <file.ics> [--account default]` | Parse an `.ics` file, retain each event's document via the daemon, store the typed event record. Cancelled events are skipped. |
 | `mimir calendar parse <file.ics> [--account default] [--json]` | Parse and print the events without the daemon. |
 | `mimir events [--json]` | List stored calendar events. |

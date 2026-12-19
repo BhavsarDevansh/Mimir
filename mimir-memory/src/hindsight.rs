@@ -41,27 +41,17 @@ impl HindsightConfig {
     }
 }
 
-/// A [`Memory`] backed by the Hindsight HTTP API.
-pub struct HindsightMemory {
-    http: reqwest::Client,
-    base_url: String,
-    bank: String,
-    api_key: Option<String>,
+/// Shared HTTP plumbing for the Hindsight API (used by the memory adapter
+/// and the admin helpers).
+pub(crate) struct ApiClient {
+    pub(crate) http: reqwest::Client,
+    pub(crate) base_url: String,
+    pub(crate) bank: String,
+    pub(crate) api_key: Option<String>,
 }
 
-impl std::fmt::Debug for HindsightMemory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HindsightMemory")
-            .field("base_url", &self.base_url)
-            .field("bank", &self.bank)
-            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
-            .finish()
-    }
-}
-
-impl HindsightMemory {
-    /// Build an adapter from its configuration.
-    pub fn new(config: HindsightConfig) -> Result<Self, MemoryError> {
+impl ApiClient {
+    pub(crate) fn new(config: &HindsightConfig) -> Result<Self, MemoryError> {
         if config.base_url.trim().is_empty() {
             return Err(MemoryError::Invalid("hindsight base_url is empty".into()));
         }
@@ -81,16 +71,20 @@ impl HindsightMemory {
         Ok(Self {
             http,
             base_url: config.base_url.trim_end_matches('/').to_string(),
-            bank: config.bank,
-            api_key: config.api_key,
+            bank: config.bank.clone(),
+            api_key: config.api_key.clone(),
         })
     }
 
-    fn bank_url(&self, suffix: &str) -> String {
+    pub(crate) fn bank_url(&self, suffix: &str) -> String {
         format!("{}/v1/default/banks/{}{suffix}", self.base_url, self.bank)
     }
 
-    fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn root_url(&self, suffix: &str) -> String {
+        format!("{}{suffix}", self.base_url)
+    }
+
+    pub(crate) fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
         let builder = self.http.request(method, url);
         match &self.api_key {
             Some(key) if !key.is_empty() => builder.bearer_auth(key),
@@ -98,7 +92,27 @@ impl HindsightMemory {
         }
     }
 
-    async fn send_json(&self, req: reqwest::RequestBuilder) -> Result<Value, MemoryError> {
+    /// Send a request expecting any success status, discarding the body.
+    pub(crate) async fn send_ok(&self, req: reqwest::RequestBuilder) -> Result<(), MemoryError> {
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| MemoryError::Http(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(MemoryError::Backend {
+                status: status.as_u16(),
+                body: truncate(&body, 400),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn send_json(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<Value, MemoryError> {
         let resp = req
             .send()
             .await
@@ -116,6 +130,30 @@ impl HindsightMemory {
         }
         serde_json::from_str(&body)
             .map_err(|e| MemoryError::Unexpected(format!("invalid JSON response: {e}")))
+    }
+}
+
+/// A [`Memory`] backed by the Hindsight HTTP API.
+pub struct HindsightMemory {
+    api: ApiClient,
+}
+
+impl std::fmt::Debug for HindsightMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HindsightMemory")
+            .field("base_url", &self.api.base_url)
+            .field("bank", &self.api.bank)
+            .field("api_key", &self.api.api_key.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+impl HindsightMemory {
+    /// Build an adapter from its configuration.
+    pub fn new(config: HindsightConfig) -> Result<Self, MemoryError> {
+        Ok(Self {
+            api: ApiClient::new(&config)?,
+        })
     }
 }
 
@@ -259,9 +297,10 @@ impl Memory for HindsightMemory {
             "async": !doc.wait,
         });
         let req = self
-            .request(reqwest::Method::POST, &self.bank_url("/memories"))
+            .api
+            .request(reqwest::Method::POST, &self.api.bank_url("/memories"))
             .json(&body);
-        let value = self.send_json(req).await?;
+        let value = self.api.send_json(req).await?;
         let parsed: RetainResponse = serde_json::from_value(value)
             .map_err(|e| MemoryError::Unexpected(format!("invalid retain response: {e}")))?;
         if !parsed.success {
@@ -302,9 +341,13 @@ impl Memory for HindsightMemory {
             body.insert("prefer_observations".into(), json!(prefer));
         }
         let req = self
-            .request(reqwest::Method::POST, &self.bank_url("/memories/recall"))
+            .api
+            .request(
+                reqwest::Method::POST,
+                &self.api.bank_url("/memories/recall"),
+            )
             .json(&Value::Object(body));
-        let value = self.send_json(req).await?;
+        let value = self.api.send_json(req).await?;
         let parsed: RecallResponse = serde_json::from_value(value)
             .map_err(|e| MemoryError::Unexpected(format!("invalid recall response: {e}")))?;
         Ok(parsed.results.into_iter().map(raw_to_evidence).collect())
@@ -330,9 +373,10 @@ impl Memory for HindsightMemory {
             body.insert("include".into(), json!({ "facts": {} }));
         }
         let req = self
-            .request(reqwest::Method::POST, &self.bank_url("/reflect"))
+            .api
+            .request(reqwest::Method::POST, &self.api.bank_url("/reflect"))
             .json(&Value::Object(body));
-        let value = self.send_json(req).await?;
+        let value = self.api.send_json(req).await?;
         let parsed: ReflectResponse = serde_json::from_value(value)
             .map_err(|e| MemoryError::Unexpected(format!("invalid reflect response: {e}")))?;
         let evidence = parsed
@@ -347,8 +391,9 @@ impl Memory for HindsightMemory {
     }
 
     async fn mental_model(&self, id: &str) -> Result<Option<MentalModel>, MemoryError> {
-        let url = self.bank_url(&format!("/mental-models/{id}"));
+        let url = self.api.bank_url(&format!("/mental-models/{id}"));
         let resp = self
+            .api
             .request(reqwest::Method::GET, &url)
             .send()
             .await

@@ -194,6 +194,11 @@ const SCHEMA: &[&str] = &[
         event_type TEXT NOT NULL,
         received_at TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS kv (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )",
 ];
 
 impl Ledger {
@@ -654,6 +659,41 @@ impl Ledger {
     // Webhook dedupe
     // -----------------------------------------------------------------------
 
+    // -----------------------------------------------------------------------
+    // Key-value cursors
+    // -----------------------------------------------------------------------
+
+    /// Read a stored cursor/value by key.
+    pub async fn kv_get(&self, key: &str) -> Result<Option<String>, AgencyError> {
+        let row = sqlx::query("SELECT value FROM kv WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(row.try_get("value")?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Store a cursor/value under a key.
+    pub async fn kv_set(
+        &self,
+        key: &str,
+        value: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AgencyError> {
+        sqlx::query(
+            "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(fmt_ts(now))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Record a webhook delivery id. Returns `true` when new, `false` when a
     /// delivery with the same event id was already seen.
     pub async fn insert_webhook_event(
@@ -892,6 +932,23 @@ mod tests {
             Some(at("2026-12-19T14:00:00Z"))
         );
         assert_eq!(ledger.rule_fire_count("r").await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn kv_round_trip_and_overwrite() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-19T12:00:00Z");
+        assert_eq!(ledger.kv_get("cursor").await.unwrap(), None);
+        ledger.kv_set("cursor", "tok-1", now).await.unwrap();
+        assert_eq!(
+            ledger.kv_get("cursor").await.unwrap().as_deref(),
+            Some("tok-1")
+        );
+        ledger.kv_set("cursor", "tok-2", now).await.unwrap();
+        assert_eq!(
+            ledger.kv_get("cursor").await.unwrap().as_deref(),
+            Some("tok-2")
+        );
     }
 
     #[tokio::test]

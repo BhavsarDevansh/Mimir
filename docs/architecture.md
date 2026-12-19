@@ -79,6 +79,7 @@ A small SQLite database at `<data_dir>/ledger.sqlite` (WAL). It stores only what
 | `approvals` | Inbox: title, body, status, deliver action JSON, evidence JSON, timestamps. |
 | `rule_state` | Per-rule `last_fired_at` and `fire_count` (cooldowns). |
 | `webhook_events` | Hindsight webhook `event_id` dedupe. |
+| `kv` | Cursors (the per-account CalDAV `sync-token`). |
 
 Timestamps are stored as RFC 3339 text. All queries are parameterised; the schema is applied idempotently at open.
 
@@ -136,6 +137,6 @@ The CLI `run`/`chat` path uses the full registry and prepends a preference-menta
 
 - One worker processes triggers sequentially; a slow `recall` blocks later triggers. Bounded concurrency is a follow-up.
 - Hindsight `recall` latency is dominated by its reranker (measured ~22 s historically); proactive paths are asynchronous so this is tolerable, and the preference mental model gives the harness a cheap standing-context path.
-- Calendar ingestion is an `.ics` import plus a CalDAV client library; the CalDAV connector is not yet wired to a CLI sync command.
+- Calendar ingestion is an `.ics` import plus `mimir calendar sync` (CalDAV sync-collection with a stored cursor; server-reported deletions are not propagated yet, and recurring events are stored as one record).
 - Actions are `notify` and `agent_run`; calendar write-back, Home Assistant, and email remain future capabilities.
 - No rule hot-reload: restart the daemon after editing rules.

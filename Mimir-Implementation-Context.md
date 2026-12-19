@@ -33,7 +33,7 @@ calendar `.ics` → typed `CalendarEvent` + Hindsight document (same stable id) 
 ## Known follow-ups
 
 - Bounded concurrency for the trigger worker (currently sequential).
-- CalDAV connector wiring (client exists in `mimir-calendar`; CLI only imports `.ics` files).
+- CalDAV deletion propagation and recurring-event expansion (sync currently ignores server deletions and stores one record per VEVENT).
 - Rule hot-reload on file change.
 - Additional deliver actions: calendar write-back, Home Assistant, email draft.
 - Richer webhook-driven standing rules (currently tag-subscription `memory_changed`).

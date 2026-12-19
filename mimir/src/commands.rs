@@ -7,19 +7,29 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use mimir_agency::{Approval, CalendarEvent, DecisionRecord, Rule, RuleSet, Trigger};
+use mimir_agency::{Approval, CalendarEvent, DecisionRecord, Ledger, Rule, RuleSet, Trigger};
+use mimir_calendar::{CalDavAuth, CalDavClient, parse_icalendar};
 use mimir_core::config::{Config, example_config_toml};
 use mimir_core::harness::{DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig, HarnessRequest};
 use mimir_core::llm::LlmClient;
 use mimir_core::tools::builtins::default_registry;
 use mimir_memory::conventions::{document_id, tag};
-use mimir_memory::{HindsightMemory, Memory, RecallQuery, ReflectQuery, RetainDoc, RetainItem};
+use mimir_memory::{
+    HindsightAdmin, HindsightMemory, Memory, RecallQuery, ReflectQuery, RetainDoc, RetainItem,
+};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::calendar_import::{events_from_ical, split_cancelled};
-use crate::cli::{CalendarCommand, Cli, Commands, MemoryCommand, RulesCommand};
+use crate::cli::{CalendarCommand, Cli, Commands, HooksCommand, MemoryCommand, RulesCommand};
 use crate::client::DaemonClient;
+
+/// The Hindsight webhook events Mimir subscribes to when registering.
+pub const DEFAULT_WEBHOOK_EVENTS: [&str; 3] = [
+    "retain.completed",
+    "consolidation.completed",
+    "memory_defense.triggered",
+];
 
 /// The example flight-preparation rule written by `mimir init`.
 pub const EXAMPLE_FLIGHT_RULE: &str = r#"# Example rule: suggest a brief before an upcoming flight.
@@ -152,6 +162,8 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Commands::Rules { command } => cmd_rules(config_arg.as_ref(), command).await,
         Commands::Memory { command } => cmd_memory(config_arg.as_ref(), command).await,
         Commands::Calendar { command } => cmd_calendar(config_arg.as_ref(), command).await,
+        Commands::Hooks { command } => cmd_hooks(config_arg.as_ref(), command).await,
+        Commands::Doctor { json } => cmd_doctor(config_arg.as_ref(), json).await,
         Commands::Events { json } => cmd_events(config_arg.as_ref(), json).await,
         Commands::Decisions { limit, json } => {
             cmd_decisions(config_arg.as_ref(), limit, json).await
@@ -680,8 +692,138 @@ async fn cmd_memory(config_arg: Option<&PathBuf>, command: MemoryCommand) -> Res
 // calendar
 // ---------------------------------------------------------------------------
 
+fn build_caldav_auth(
+    username: Option<&str>,
+    password_env: Option<&str>,
+    token_env: Option<&str>,
+) -> Result<CalDavAuth> {
+    match (username, password_env, token_env) {
+        (Some(username), Some(env_name), None) => {
+            let password = std::env::var(env_name)
+                .with_context(|| format!("reading the CalDAV password from ${env_name}"))?;
+            if password.is_empty() {
+                bail!("${env_name} is empty");
+            }
+            Ok(CalDavAuth::Basic {
+                username: username.to_string(),
+                password,
+            })
+        }
+        (None, None, Some(env_name)) => {
+            let token = std::env::var(env_name)
+                .with_context(|| format!("reading the CalDAV token from ${env_name}"))?;
+            if token.is_empty() {
+                bail!("${env_name} is empty");
+            }
+            Ok(CalDavAuth::Bearer { token })
+        }
+        _ => bail!("provide either --username with --password-env, or --token-env"),
+    }
+}
+
 async fn cmd_calendar(config_arg: Option<&PathBuf>, command: CalendarCommand) -> Result<()> {
     match command {
+        CalendarCommand::Sync {
+            url,
+            account,
+            username,
+            password_env,
+            token_env,
+            full,
+        } => {
+            let (config, _) = load_config(config_arg)?;
+            let auth = build_caldav_auth(
+                username.as_deref(),
+                password_env.as_deref(),
+                token_env.as_deref(),
+            )?;
+            let caldav =
+                CalDavClient::with_default_http(auth).context("building the CalDAV client")?;
+            let ledger = Ledger::open(&config.ledger_path())
+                .await
+                .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
+            let cursor_key = format!("caldav_sync_token:{account}");
+            let mut token = if full {
+                None
+            } else {
+                ledger
+                    .kv_get(&cursor_key)
+                    .await
+                    .context("reading the CalDAV sync cursor")?
+            };
+
+            // Page through truncated responses (RFC 6578 §6.5) until drained.
+            let mut resources = Vec::new();
+            let mut deleted_total = 0usize;
+            for _ in 0..10 {
+                let result = caldav
+                    .sync_collection(&url, token.as_deref())
+                    .await
+                    .context("running the CalDAV sync")?;
+                resources.extend(result.changed);
+                deleted_total += result.deleted.len();
+                let truncated = result.truncated;
+                let advanced = result.new_sync_token.is_some() && result.new_sync_token != token;
+                token = result.new_sync_token;
+                if !truncated || !advanced {
+                    break;
+                }
+            }
+
+            let mut by_id: std::collections::BTreeMap<String, CalendarEvent> =
+                std::collections::BTreeMap::new();
+            for resource in &resources {
+                let Some(ical) = &resource.calendar_data else {
+                    continue;
+                };
+                for raw in parse_icalendar(ical, &resource.href, resource.etag.as_deref()) {
+                    if let Some(event) =
+                        CalendarEvent::from_vevent(&raw.vevent, &account, Some(&raw.href))
+                    {
+                        by_id.insert(event.id.clone(), event);
+                    }
+                }
+            }
+            let (importable, cancelled) = split_cancelled(by_id.into_values().collect());
+
+            let stored = if importable.is_empty() {
+                0
+            } else {
+                let client = client_from_config(&config)?;
+                let result = client
+                    .ingest_calendar(&importable)
+                    .await
+                    .context("sending events to the daemon")?;
+                result["stored"].as_u64().unwrap_or(0) as usize
+            };
+            if let Some(token) = &token {
+                ledger
+                    .kv_set(&cursor_key, token, Utc::now())
+                    .await
+                    .context("saving the CalDAV sync cursor")?;
+            }
+
+            println!(
+                "Synced {} changed resource(s): imported {} event(s) ({} cancelled skipped).",
+                resources.len(),
+                stored,
+                cancelled
+            );
+            for event in importable.iter().take(10) {
+                println!(
+                    "  {}  {:<9}  {}",
+                    fmt_time(event.starts_at),
+                    event.event_kind.as_str(),
+                    event.title
+                );
+            }
+            if deleted_total > 0 {
+                println!(
+                    "Note: {deleted_total} server-side deletion(s) reported; deletion propagation is not wired yet."
+                );
+            }
+            Ok(())
+        }
         CalendarCommand::Parse {
             file,
             account,
@@ -757,6 +899,198 @@ async fn cmd_calendar(config_arg: Option<&PathBuf>, command: CalendarCommand) ->
             Ok(())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// hooks / doctor
+// ---------------------------------------------------------------------------
+
+fn admin_from_config(config: &Config) -> Result<HindsightAdmin> {
+    HindsightAdmin::new(config.hindsight_config()).context("building the Hindsight admin client")
+}
+
+async fn cmd_hooks(config_arg: Option<&PathBuf>, command: HooksCommand) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let admin = admin_from_config(&config)?;
+    match command {
+        HooksCommand::Register {
+            url,
+            secret,
+            events,
+            json,
+        } => {
+            let url =
+                url.unwrap_or_else(|| format!("http://{}/hooks/hindsight", config.daemon.listen));
+            let secret = secret
+                .or_else(|| config.daemon.webhook_secret.clone())
+                .filter(|s| !s.trim().is_empty());
+            if secret.is_none() {
+                bail!(
+                    "no webhook secret: set daemon.webhook_secret in the config or pass --secret \
+                     (the receiver needs the same secret to verify deliveries)"
+                );
+            }
+            let event_types: Vec<String> = if events.is_empty() {
+                DEFAULT_WEBHOOK_EVENTS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            } else {
+                events
+            };
+            let registration = admin
+                .register_webhook(&url, secret.as_deref(), &event_types)
+                .await
+                .context("registering the Hindsight webhook")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&registration)?);
+            } else {
+                println!(
+                    "Registered webhook {} -> {} ({})",
+                    registration.id,
+                    registration.url,
+                    registration.event_types.join(", ")
+                );
+            }
+            Ok(())
+        }
+        HooksCommand::List { json } => {
+            let hooks = admin
+                .list_webhooks()
+                .await
+                .context("listing Hindsight webhooks")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&hooks)?);
+            } else if hooks.is_empty() {
+                println!("No webhooks registered on bank {}.", config.memory.bank);
+            } else {
+                for hook in &hooks {
+                    println!(
+                        "{}  enabled={}  {}  [{}]",
+                        hook.id,
+                        hook.enabled,
+                        hook.url,
+                        hook.event_types.join(", ")
+                    );
+                }
+            }
+            Ok(())
+        }
+        HooksCommand::Remove { id } => {
+            admin
+                .delete_webhook(&id)
+                .await
+                .with_context(|| format!("removing webhook {id}"))?;
+            println!("Removed webhook {id}.");
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_doctor(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
+    let path = resolve_config_path(config_arg);
+    // (name, ok, detail)
+    let mut checks: Vec<(String, bool, String)> = Vec::new();
+    let config = match Config::load_from(&path) {
+        Ok(config) => {
+            checks.push(("config".into(), true, path.display().to_string()));
+            Some(config)
+        }
+        Err(e) => {
+            checks.push(("config".into(), false, e.to_string()));
+            None
+        }
+    };
+    if let Some(config) = &config {
+        match RuleSet::from_dir(&config.rules_dir()) {
+            Ok(set) => checks.push((
+                "rules".into(),
+                true,
+                format!(
+                    "{} rule(s) from {}",
+                    set.len(),
+                    config.rules_dir().display()
+                ),
+            )),
+            Err(e) => checks.push(("rules".into(), false, e.to_string())),
+        }
+        match admin_from_config(config) {
+            Ok(admin) => match admin.health().await {
+                Ok(()) => checks.push((
+                    "hindsight".into(),
+                    true,
+                    format!(
+                        "{} (bank {})",
+                        config.memory.hindsight_url, config.memory.bank
+                    ),
+                )),
+                Err(e) => checks.push((
+                    "hindsight".into(),
+                    false,
+                    format!("{}: {e}", config.memory.hindsight_url),
+                )),
+            },
+            Err(e) => checks.push(("hindsight".into(), false, e.to_string())),
+        }
+        checks.push((
+            "llm".into(),
+            true,
+            format!(
+                "{} (model {}, api key {})",
+                config.llm.base_url,
+                config.llm.model,
+                if config.llm.api_key.trim().is_empty() {
+                    "not set"
+                } else {
+                    "set"
+                }
+            ),
+        ));
+        match DaemonClient::new(&config.daemon.listen) {
+            Ok(client) => match client.status().await {
+                Ok(_) => checks.push((
+                    "daemon".into(),
+                    true,
+                    format!("running at {}", config.daemon.listen),
+                )),
+                Err(_) => checks.push((
+                    "daemon".into(),
+                    true,
+                    format!("not running at {}", config.daemon.listen),
+                )),
+            },
+            Err(e) => checks.push(("daemon".into(), false, e.to_string())),
+        }
+    }
+    if json {
+        let value: Vec<_> = checks
+            .iter()
+            .map(|(check, ok, detail)| json!({"check": check, "ok": ok, "detail": detail}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        for (name, ok, detail) in &checks {
+            println!(
+                "[{}] {:<10} {}",
+                if *ok { "ok" } else { "fail" },
+                name,
+                detail
+            );
+        }
+    }
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, ok, _)| !ok)
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    if !failed.is_empty() {
+        bail!(
+            "doctor found {} failing check(s): {}",
+            failed.len(),
+            failed.join(", ")
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -56,8 +56,13 @@ mimir init                          # writes ~/.config/mimir/config.toml + an ex
 $EDITOR ~/.config/mimir/config.toml # set [llm] credentials; confirm [memory] bank/url
 mimir start                         # daemon in the background (logs in the data dir)
 
-# Bring in some calendar events
+# Bring in some calendar events (an .ics file, or a CalDAV calendar)
 mimir calendar import trip.ics
+# mimir calendar sync --url https://… --username you --password-env CALDAV_PW
+
+# Optional: subscribe Mimir to Hindsight memory-change webhooks
+# (set daemon.webhook_secret in the config first)
+mimir hooks register
 
 # The scheduler emits event.upcoming as events enter the look-ahead window; the
 # example rule drafts a brief into the inbox. Then:
@@ -66,6 +71,7 @@ mimir approve <id>                  # delivers the notification, retains accepta
 mimir decisions                     # audit log: rule, score, reason, evidence ids
 
 # Reactive harness — same memory, same tools
+mimir doctor                        # config, rules, Hindsight, LLM, daemon
 mimir run "What do I know about my trip to Wellington?"
 mimir chat
 mimir stop

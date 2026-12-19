@@ -97,6 +97,18 @@ pub enum Commands {
         #[command(subcommand)]
         command: CalendarCommand,
     },
+    /// Manage Hindsight webhooks for memory-change triggers.
+    Hooks {
+        /// The hooks action.
+        #[command(subcommand)]
+        command: HooksCommand,
+    },
+    /// Check configuration, rules, Hindsight connectivity, and the daemon.
+    Doctor {
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// List stored calendar events.
     Events {
         /// Print raw JSON.
@@ -119,6 +131,37 @@ pub enum Commands {
         /// Print raw JSON.
         #[arg(long)]
         json: bool,
+    },
+}
+
+/// `mimir hooks` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum HooksCommand {
+    /// Register Mimir's webhook receiver on the Hindsight bank.
+    Register {
+        /// Callback URL (defaults to `http://<daemon.listen>/hooks/hindsight`).
+        #[arg(long)]
+        url: Option<String>,
+        /// HMAC signing secret (defaults to `daemon.webhook_secret`).
+        #[arg(long)]
+        secret: Option<String>,
+        /// Event type to subscribe (repeatable; defaults to all three).
+        #[arg(long = "event")]
+        events: Vec<String>,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List webhooks registered on the bank.
+    List {
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a webhook by id.
+    Remove {
+        /// The webhook id.
+        id: String,
     },
 }
 
@@ -191,6 +234,28 @@ pub enum MemoryCommand {
 /// `mimir calendar` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum CalendarCommand {
+    /// Sync a CalDAV calendar into the daemon, incrementally via a stored
+    /// sync token.
+    Sync {
+        /// The CalDAV calendar collection URL.
+        #[arg(long)]
+        url: String,
+        /// Account label used in event ids and document ids.
+        #[arg(long, default_value = "default")]
+        account: String,
+        /// HTTP Basic username (used with --password-env).
+        #[arg(long)]
+        username: Option<String>,
+        /// Name of the environment variable holding the app password.
+        #[arg(long)]
+        password_env: Option<String>,
+        /// Name of the environment variable holding an OAuth bearer token.
+        #[arg(long)]
+        token_env: Option<String>,
+        /// Ignore the stored sync token and perform a full sync.
+        #[arg(long)]
+        full: bool,
+    },
     /// Import an iCalendar (.ics) file into the daemon: retains documents and
     /// stores typed event records for the scheduler.
     Import {

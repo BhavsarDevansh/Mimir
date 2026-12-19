@@ -114,25 +114,23 @@ curl -s -X DELETE http://127.0.0.1:8888/v1/default/banks/mimir-smoke
 
 - Do not co-sign or co-author commits or pull requests.
 
-## Branching Workflow
+## Branching and Commit Workflow
 
-- **Always create a new branch before starting work.** Never commit directly to `main`.
-- Branch naming (lowercase, hyphens):
-  - Features / enhancements: `feat/<task-name>`, e.g. `feat/caldav-sync`
-  - Bug fixes: `bugfix/<description>`, e.g. `bugfix/quiet-hours-window`
-- Branches should be descriptive enough to identify the issue or task.
+- **Commit directly to `main`.** This is a single-developer repository: work lands on `main` without feature branches or pull requests unless the user explicitly asks for a branch or PR.
+- Before pushing, make sure `main` is up to date (`git pull --rebase origin main`) and that fmt, clippy, and the full test suite pass locally.
+- Never rewrite history that has already been pushed to `main` (no `git push --force`).
+- Keep commits focused: one logical change per commit, with a clear message describing what changed and why.
+- If a branch is used at the user's request, name it in lowercase with hyphens (`feat/<task-name>`, `bugfix/<description>`).
 
 ## Finishing Work
 
 After implementation is complete and all tests pass:
 
 1. Run the code review pass and action all findings.
-2. Stage the changes (`git add ...`).
+2. Bump the version (see Semantic Versioning) and stage the change set (`git add ...`).
 3. Commit with a clear, descriptive message summarising what was done (and why).
-4. Bump the version (see Semantic Versioning) in the same commit.
-5. Push the branch (`git push origin <branch-name>`).
-6. Open a Pull Request. If the work resolves an issue, include a closing statement such as `Closes #2` or `Fixes #5`; otherwise state what the change does, summarise the key changes, and reference updated documentation.
-7. Do not merge the PR yourself unless explicitly asked.
+4. Push to `main` (`git push origin main`).
+5. If the work resolves a GitHub issue, reference it in the commit message (`Closes #2`, `Fixes #5`) and update the issue tracker; otherwise just summarise what changed.
 
 ## Issue Hygiene
 
@@ -166,7 +164,7 @@ Mimir is **not a public library** — it is a personal, self-hosted application.
 5. Run fmt, clippy, and the full test suite.
 6. Update `docs/` and `docs/wiki/` (and `README.md` when commands or setup change).
 7. Run the code review pass and action every finding.
-8. Bump the version, commit, push, and open/update the PR.
+8. Bump the version, commit, and push to `main` (use a branch/PR only when the user explicitly asks for one).
 
 ## Safety Policy
 

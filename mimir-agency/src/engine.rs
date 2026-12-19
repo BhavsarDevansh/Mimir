@@ -146,6 +146,12 @@ impl AgencyEngine {
         *self.rules.write().unwrap_or_else(|e| e.into_inner()) = rules;
     }
 
+    /// A clone of the currently loaded rules (used by the scheduler for timer
+    /// schedules and by diagnostics).
+    pub fn rules_snapshot(&self) -> Vec<Rule> {
+        self.with_rules(|rules| rules.rules().to_vec())
+    }
+
     /// The memory backend.
     pub fn memory(&self) -> &Arc<dyn Memory> {
         &self.memory
@@ -840,6 +846,57 @@ body = "Starts {{time}} from {{location}}."
         assert_eq!(outcomes, vec!["skipped_cooldown", "suggested"]);
         assert_eq!(fx.engine.pending_approvals().await.unwrap().len(), 1);
         assert_eq!(fx.agent.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn timer_trigger_fires_only_the_rule_it_names() {
+        const TIMER_RULE: &str = r#"
+name = "timer.brief"
+[trigger]
+kind = "timer"
+schedule = "weekdays 08:00"
+[policy]
+mode = "notify"
+[action]
+type = "notify"
+title = "Brief for {{date}}"
+body = "Scheduled {{schedule}} at {{time}}"
+"#;
+        let other = TIMER_RULE.replace("timer.brief", "timer.other");
+        let fx = fixture(&[TIMER_RULE, other.as_str()], FakeAgent::new("unused")).await;
+        let slot = DateTime::parse_from_rfc3339("2026-12-21T08:00:00+00:00").unwrap();
+        let trigger = Trigger::new(
+            TriggerKind::Timer,
+            "timer:timer.brief:slotslot",
+            now(),
+            vec![],
+            TriggerPayload::Timer(crate::trigger::TimerFired {
+                rule: "timer.brief".into(),
+                schedule: "weekdays 08:00".into(),
+                scheduled_for: slot,
+            }),
+        );
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(
+            records.len(),
+            1,
+            "only the named timer rule matches: {records:?}"
+        );
+        assert_eq!(records[0].rule_name, "timer.brief");
+        assert_eq!(records[0].outcome, "notified");
+        assert!(
+            (records[0].score - 0.5).abs() < 1e-9,
+            "{}",
+            records[0].score
+        );
+        assert_eq!(
+            fx.notifier.sent(),
+            vec![(
+                "Brief for Monday 21 December 2026".to_string(),
+                "Scheduled weekdays 08:00 at 08:00".to_string()
+            )]
+        );
     }
 
     #[tokio::test]

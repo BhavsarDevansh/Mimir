@@ -589,6 +589,10 @@ fn rule_trigger_summary(rule: &Rule) -> String {
                 format!("memory_changed tags={}", rule.trigger.tags.join(","))
             }
         }
+        RuleTriggerKind::Timer => match &rule.trigger.schedule {
+            Some(schedule) => format!("timer schedule={schedule}"),
+            None => "timer".to_string(),
+        },
     }
 }
 

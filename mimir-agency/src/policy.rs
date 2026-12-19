@@ -165,6 +165,7 @@ mod tests {
                 event_kind: None,
                 within: None,
                 tags: vec![],
+                schedule: None,
             },
             evidence: None,
             policy: RulePolicy {

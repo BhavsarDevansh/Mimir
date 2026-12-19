@@ -796,6 +796,72 @@ END:VCALENDAR</cal:calendar-data>
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn timer_rule_fires_once_per_slot() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    std::fs::write(
+        rules_dir.join("timer_ping.toml"),
+        r#"
+name = "timer.ping"
+[trigger]
+kind = "timer"
+schedule = "every 1h"
+[policy]
+mode = "notify"
+[action]
+type = "notify"
+title = "Timer tick"
+body = "Fired at {{time}} on {{date}}"
+"#,
+    )
+    .unwrap();
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+
+    // The first scheduler tick fires the timer rule immediately and records a
+    // notified decision.
+    let mut fired = false;
+    for _ in 0..50 {
+        let out = run_mimir(&config, &["decisions", "--json"]).await;
+        if out.status.success() {
+            let decisions = json_output(&out).await;
+            if decisions.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|d| d["rule_name"] == "timer.ping" && d["outcome"] == "notified")
+            }) {
+                fired = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(fired, "timer rule should fire on the first scheduler tick");
+
+    // Further ticks inside the same hour slot are deduped by the trigger key.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let out = run_mimir(&config, &["decisions", "--json"]).await;
+    let decisions = json_output(&out).await;
+    let count = decisions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["rule_name"] == "timer.ping")
+        .count();
+    assert_eq!(count, 1, "one decision per timer slot: {decisions}");
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reload_command_loads_a_new_rule_file() {
     let server = MockServer::start().await;
     mount_backend(&server).await;

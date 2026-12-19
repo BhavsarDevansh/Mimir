@@ -10,7 +10,7 @@ version = 1               # default 1; recorded in every decision
 cooldown = "12h"          # optional; e.g. "90m", "2h 30m"
 
 [trigger]
-kind = "event_upcoming"   # or "memory_changed"
+kind = "event_upcoming"   # "event_upcoming", "memory_changed", or "timer"
 
 [evidence]                # optional
 recall_query = "What do I know about {{title}} and my travel preferences?"
@@ -50,6 +50,39 @@ Matches triggers from Hindsight webhooks. Hindsight sends the document's tags wi
 |---|---|
 | `tags` | Subscribe to any trigger carrying one of these tags. Empty = every change. |
 
+### `kind = "timer"`
+
+Fires on a schedule — the standing-rule path (morning brief, weekly review, periodic check). Each timer rule owns its schedule and receives its own trigger named after the rule; two timer rules never collide, and each scheduled slot fires once (deduped by `timer:<rule name>:<slot unix seconds>`).
+
+| Field | Meaning |
+|---|---|
+| `schedule` | Required. When to fire, in local time: `HH:MM` (daily), `daily HH:MM`, `weekdays HH:MM` (Monday–Friday), `weekends HH:MM`, or a comma list of days (`mon,thu 18:30`); or a fixed UTC-aligned interval, `every <duration>` (e.g. `every 6h`, `every 30m`). |
+
+Wall-clock schedules only fire inside a 10-minute grace window after the scheduled time, so a daemon started at 23:50 does not deliver the 08:00 brief; a machine that wakes a few minutes late still gets it. Interval schedules fire on the first scheduler tick inside each interval slot. The local offset comes from the system clock at evaluation time (same as `quiet_hours`), and the scheduler re-reads the active rule set every tick, so `mimir reload` picks up new or edited schedules.
+
+```toml
+name = "timer.morning"
+description = "Weekday morning brief"
+cooldown = "12h"
+
+[trigger]
+kind = "timer"
+schedule = "weekdays 08:00"
+
+[evidence]
+recall_query = "What do I know about today's plans and my preferences?"
+mental_model = "preferences"
+
+[policy]
+mode = "suggest"
+
+[action]
+type = "agent_run"
+goal = "Write a short brief for {{date}}."
+tools = ["memory_recall", "get_current_time"]
+notify_title = "Morning brief — {{date}}"
+```
+
 ## Evidence
 
 | Field | Meaning |
@@ -66,6 +99,7 @@ The deterministic score is `0.3 + 0.4*urgency + 0.2*evidence + 0.1*has_mental_mo
 
 - Event urgency: ≤2h → 1.0, ≤6h → 0.8, ≤24h → 0.5, ≤72h → 0.2, otherwise 0.1.
 - Memory-change urgency: 0.3.
+- Timer urgency: 0.5 (the slot is due by design).
 - Evidence: `min(1, evidence_count / 5)`.
 
 Policy order: cooldown → mode → `min_score` → quiet hours.
@@ -107,9 +141,27 @@ For `event_upcoming`: `title`, `date` (e.g. `Sunday 20 December 2026`), `time` (
 
 For `memory_changed`: `event`, `document_id`, `summary`, `trigger_id`, `rule_name`, `dedupe_key`.
 
+For `timer`: `scheduled_for` (RFC 3339 with local offset), `date` (local, e.g. `Monday 21 December 2026`), `time` (local `HH:MM`), `schedule` (the rule's schedule expression), `rule` (the rule name), `trigger_id`, `rule_name`, `dedupe_key`.
+
 ## Reloading
 
-After editing rule files, run `mimir reload` (or send SIGHUP to the daemon). `POST /reload` re-reads the rules directory and swaps the active set; invalid TOML is rejected without replacing the working set.
+After editing rule files, run `mimir reload` (or send SIGHUP to the daemon). `POST /reload` re-reads the rules directory and swaps the active set; invalid TOML is rejected without replacing the working set. Timer schedules are read from the active set on every scheduler tick, so reload also applies schedule changes.
+
+## Minimal daily reminder
+
+```toml
+name = "timer.stretch"
+[trigger]
+kind = "timer"
+schedule = "every 2h"
+[policy]
+mode = "notify"
+quiet_hours = "22:00-07:00"
+[action]
+type = "notify"
+title = "Stretch break"
+body = "You scheduled a reminder for {{time}}."
+```
 
 ## Minimal memory watcher
 

@@ -2,12 +2,14 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 
 use crate::error::AgencyError;
 use crate::event::CalendarEvent;
 use crate::ledger::Ledger;
-use crate::trigger::{EventUpcoming, Trigger, TriggerKind, TriggerPayload};
+use crate::rule::{Rule, RuleTriggerKind};
+use crate::schedule::Schedule;
+use crate::trigger::{EventUpcoming, TimerFired, Trigger, TriggerKind, TriggerPayload};
 
 /// Build the `event.upcoming` trigger for a calendar event.
 ///
@@ -53,6 +55,49 @@ pub async fn due_event_triggers(
         .iter()
         .map(|event| upcoming_event_trigger(event, now))
         .collect())
+}
+
+/// Timer triggers that are due at `now` for the enabled timer rules.
+///
+/// Each timer rule has its own schedule and gets its own trigger, deduped per
+/// slot with `timer:<rule name>:<slot unix seconds>`. Wall-clock slots only
+/// fire within the schedule's grace window, so a missed time is skipped rather
+/// than fired late; interval slots fire on the first tick inside the slot.
+pub fn due_timer_triggers(
+    rules: &[Rule],
+    now: DateTime<Utc>,
+    local_offset_secs: i32,
+) -> Vec<Trigger> {
+    let Some(local_offset) = FixedOffset::east_opt(local_offset_secs) else {
+        return Vec::new();
+    };
+    let mut triggers = Vec::new();
+    for rule in rules {
+        if !rule.enabled || rule.trigger.kind != RuleTriggerKind::Timer {
+            continue;
+        }
+        let Some(schedule_raw) = &rule.trigger.schedule else {
+            continue;
+        };
+        let Ok(schedule) = Schedule::parse(schedule_raw) else {
+            continue;
+        };
+        let Some(slot) = schedule.due_slot(now, local_offset_secs) else {
+            continue;
+        };
+        triggers.push(Trigger::new(
+            TriggerKind::Timer,
+            format!("timer:{}:{}", rule.name, slot.timestamp()),
+            now,
+            Vec::new(),
+            TriggerPayload::Timer(TimerFired {
+                rule: rule.name.clone(),
+                schedule: schedule_raw.clone(),
+                scheduled_for: slot.with_timezone(&local_offset),
+            }),
+        ));
+    }
+    triggers
 }
 
 #[cfg(test)]
@@ -109,6 +154,114 @@ mod tests {
                 assert_eq!(p.starts_at, at("2026-12-20T09:00:00Z"));
             }
             other => panic!("expected event_upcoming, got {other:?}"),
+        }
+    }
+
+    const TIMER_RULE: &str = r#"
+name = "timer.brief"
+[trigger]
+kind = "timer"
+schedule = "weekdays 08:00"
+[policy]
+mode = "notify"
+[action]
+type = "notify"
+title = "Brief for {{date}}"
+body = "Scheduled {{schedule}} at {{time}}"
+"#;
+
+    fn timer_rule(toml: &str) -> Rule {
+        crate::rule::RuleSet::parse_rule(toml).unwrap()
+    }
+
+    #[test]
+    fn due_timer_triggers_fires_a_clock_rule_within_grace() {
+        let rule = timer_rule(TIMER_RULE);
+        // Monday 21 December 2026, 08:01 UTC.
+        let now = at("2026-12-21T08:01:00Z");
+        let triggers = due_timer_triggers(std::slice::from_ref(&rule), now, 0);
+        assert_eq!(triggers.len(), 1);
+        let trigger = &triggers[0];
+        assert_eq!(trigger.kind, TriggerKind::Timer);
+        let slot = at("2026-12-21T08:00:00Z");
+        assert_eq!(
+            trigger.dedupe_key,
+            format!("timer:timer.brief:{}", slot.timestamp())
+        );
+        match &trigger.payload {
+            TriggerPayload::Timer(p) => {
+                assert_eq!(p.rule, "timer.brief");
+                assert_eq!(p.schedule, "weekdays 08:00");
+                assert_eq!(
+                    p.scheduled_for,
+                    slot.with_timezone(&FixedOffset::east_opt(0).unwrap())
+                );
+            }
+            other => panic!("expected timer payload, got {other:?}"),
+        }
+        // Later than the grace window: skipped, not fired late.
+        let late = at("2026-12-21T08:30:00Z");
+        assert!(due_timer_triggers(std::slice::from_ref(&rule), late, 0).is_empty());
+        // Not a weekday.
+        let sunday = at("2026-12-20T08:01:00Z");
+        assert!(due_timer_triggers(std::slice::from_ref(&rule), sunday, 0).is_empty());
+    }
+
+    #[test]
+    fn each_timer_rule_gets_its_own_trigger_and_disabled_is_skipped() {
+        let first = timer_rule(TIMER_RULE);
+        let second = timer_rule(&TIMER_RULE.replace("timer.brief", "timer.second"));
+        let mut disabled = timer_rule(&TIMER_RULE.replace("timer.brief", "timer.off"));
+        disabled.enabled = false;
+        let now = at("2026-12-21T08:01:00Z");
+        let triggers = due_timer_triggers(&[first, second, disabled], now, 0);
+        assert_eq!(triggers.len(), 2);
+        assert_ne!(triggers[0].dedupe_key, triggers[1].dedupe_key);
+        assert!(triggers[0].dedupe_key.starts_with("timer:timer."));
+    }
+
+    #[test]
+    fn interval_timer_fires_once_per_slot() {
+        let rule = timer_rule(
+            r#"
+name = "timer.ping"
+[trigger]
+kind = "timer"
+schedule = "every 6h"
+[action]
+type = "notify"
+title = "Ping"
+body = "{{time}}"
+"#,
+        );
+        let early = due_timer_triggers(std::slice::from_ref(&rule), at("2026-12-19T07:30:00Z"), 0);
+        let later = due_timer_triggers(std::slice::from_ref(&rule), at("2026-12-19T07:45:00Z"), 0);
+        assert_eq!(early.len(), 1);
+        assert_eq!(later.len(), 1);
+        assert_eq!(early[0].dedupe_key, later[0].dedupe_key);
+        assert_eq!(
+            early[0].dedupe_key,
+            format!(
+                "timer:timer.ping:{}",
+                at("2026-12-19T06:00:00Z").timestamp()
+            )
+        );
+        let next_slot =
+            due_timer_triggers(std::slice::from_ref(&rule), at("2026-12-19T12:10:00Z"), 0);
+        assert_ne!(next_slot[0].dedupe_key, early[0].dedupe_key);
+    }
+
+    #[test]
+    fn timer_trigger_uses_the_local_offset() {
+        let rule = timer_rule(TIMER_RULE.replace("weekdays 08:00", "08:00").as_str());
+        // 19:01 UTC is 08:01 the next day in UTC+13.
+        let triggers = due_timer_triggers(&[rule], at("2026-12-19T19:01:00Z"), 13 * 3600);
+        assert_eq!(triggers.len(), 1);
+        match &triggers[0].payload {
+            TriggerPayload::Timer(p) => {
+                assert_eq!(p.scheduled_for.to_rfc3339(), "2026-12-20T08:00:00+13:00");
+            }
+            other => panic!("expected timer payload, got {other:?}"),
         }
     }
 

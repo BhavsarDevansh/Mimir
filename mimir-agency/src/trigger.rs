@@ -1,6 +1,6 @@
 //! Triggers: what wakes the daemon.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Where a trigger came from.
@@ -34,6 +34,19 @@ pub enum TriggerPayload {
     EventUpcoming(EventUpcoming),
     /// Something in the memory bank changed.
     MemoryChanged(MemoryChanged),
+    /// A timer rule's schedule is due.
+    Timer(TimerFired),
+}
+
+/// Typed payload for a scheduled (timer) trigger.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimerFired {
+    /// The rule whose schedule fired (each timer rule gets its own trigger).
+    pub rule: String,
+    /// The schedule expression as written in the rule.
+    pub schedule: String,
+    /// The scheduled slot in the user's local time (offset preserved).
+    pub scheduled_for: DateTime<FixedOffset>,
 }
 
 /// Typed payload for an upcoming calendar event.
@@ -140,6 +153,11 @@ impl Trigger {
                 }
                 s
             }
+            TriggerPayload::Timer(t) => format!(
+                "timer for rule {} (scheduled {})",
+                t.rule,
+                t.scheduled_for.to_rfc3339()
+            ),
         }
     }
 }

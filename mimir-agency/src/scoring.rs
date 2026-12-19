@@ -42,6 +42,9 @@ pub fn urgency(trigger: &Trigger, now: DateTime<Utc>) -> f64 {
             }
         }
         TriggerPayload::MemoryChanged(_) => 0.3,
+        // A timer slot is due by design; mid-band baseline so standing rules
+        // pass modest score floors without outranking imminent events.
+        TriggerPayload::Timer(_) => 0.5,
     }
 }
 

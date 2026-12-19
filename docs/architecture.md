@@ -49,6 +49,7 @@ A `Trigger` is a unique id, a family (`timer` / `connector` / `memory`), a `dedu
 
 - `event_upcoming`: from the calendar scheduler. Fields: event id, title, start/end, location, kind (`flight` / `appointment`), attendees, document id. Dedupe key `event.upcoming:<event-id>:<starts_at unix seconds>` — an event produces one upcoming trigger per scheduled start time, so rescheduling it fires again at the new time.
 - `memory_changed`: from Hindsight webhooks. Carries event type, bank, operation id, status, document id, tags, and a short summary. Dedupe key = Hindsight's `event_id`.
+- `timer`: from the scheduler when an enabled timer rule's schedule is due. Carries the rule name, the schedule expression as written, and the scheduled slot in local time (offset preserved). Dedupe key `timer:<rule-name>:<slot unix seconds>` — one slot fires once. Each timer rule gets its own trigger and the rule matches only the trigger that names it.
 
 Triggers are inserted into the ledger with a unique `dedupe_key`; a duplicate submit is ignored. The daemon worker processes up to `daemon.worker_concurrency` triggers at once (default 4) and marks each processed; triggers left unprocessed before a shutdown are re-queued at startup. Evaluations of the same rule are serialized with a per-rule async lock, so two triggers matching one rule cannot both pass the cooldown check and fire twice; different rules run concurrently.
 
@@ -58,7 +59,7 @@ A rule is one `.toml` file in the rules directory (see `docs/rules.md` for all f
 
 1. **Cooldown** (`rule.cooldown` against `rule_state.last_fired_at`) — skipped before any evidence work.
 2. **Evidence** — if the rule declares `evidence`, the engine runs `recall` (query template + tag filter + token budget + budget, default `low`) and reads the named `mental_model` (Hindsight's precomputed living document; cheap).
-3. **Score** (`mimir-agency::scoring`) — deterministic: `0.3 + 0.4*urgency + 0.2*evidence + 0.1*mental_model`, clamped to `0..=1`. Urgency bands for events: ≤2h → 1.0, ≤6h → 0.8, ≤24h → 0.5, ≤72h → 0.2, else 0.1; memory changes → 0.3. Evidence = `min(1, count/5)`.
+3. **Score** (`mimir-agency::scoring`) — deterministic: `0.3 + 0.4*urgency + 0.2*evidence + 0.1*mental_model`, clamped to `0..=1`. Urgency bands for events: ≤2h → 1.0, ≤6h → 0.8, ≤24h → 0.5, ≤72h → 0.2, else 0.1; memory changes → 0.3; timer slots → 0.5. Evidence = `min(1, count/5)`.
 4. **Policy** (`mimir-agency::policy`) — order: cooldown → mode (`ignore` records an ignore) → `min_score` → quiet hours. `notify` mode downgrades to `suggest` inside quiet hours. `suggest` is the default mode.
 5. **Action** — `agent_run` (bounded harness with an allow-listed tool subset; goal and title are `{{var}}` templates over the trigger) or `notify` (fixed templates). In `suggest` mode the draft is stored as an approval and the rule's cooldown starts; in `notify` mode it is delivered immediately, the outcome is retained, and the cooldown starts.
 
@@ -89,6 +90,8 @@ Timestamps are stored as RFC 3339 text. All queries are parameterised; the schem
 ## Scheduler
 
 Every `daemon.scheduler_interval_secs` (and once at startup), the scheduler asks the ledger for non-cancelled events with `starts_at` in `(now, now + calendar_lookahead_hours]` that have never been triggered. Each becomes an `event.upcoming` trigger; the engine submit dedupes by key, and the event is marked triggered. If submit fails the event stays untriggered and is retried next tick. When a sync moves an event's `starts_at`, `upsert_event` clears `triggered_at` and the start-time component of the dedupe key makes the new time a fresh trigger; an unchanged re-sync keeps the event triggered.
+
+The same tick evaluates the active timer rules (`mimir-agency::schedule` + `due_timer_triggers`) with the clock's local offset. Schedules are parsed deterministically in Rust: a wall-clock time on selected weekdays (`08:00`, `weekdays 08:00`, `mon,thu 18:30`) or a UTC-aligned interval (`every 6h`). Wall-clock slots are due only within a 10-minute grace window (`CLOCK_GRACE_SECS`), so a missed time is skipped rather than fired late; interval slots are due for the whole slot. Each due rule yields a `timer` trigger whose dedupe key is `timer:<rule-name>:<slot unix seconds>`, submitted through the engine like any other trigger. Because the scheduler reads the engine's current rule snapshot each tick, `mimir reload` applies schedule edits without a restart.
 
 ## Hindsight webhook receiver
 

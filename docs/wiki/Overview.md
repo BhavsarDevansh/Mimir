@@ -78,12 +78,35 @@ mimir chat
 
 ## Writing your own rule
 
-Drop a `.toml` file into your rules directory and restart the daemon. A rule names when it fires (`event_upcoming` or `memory_changed`), what evidence to gather, how cautious to be (`suggest` asks you first, `notify` acts immediately, `ignore` mutes it), and what to do (a fixed notification or an agent run). See `docs/rules.md` for every field.
+Drop a `.toml` file into your rules directory and restart the daemon (or run `mimir reload`). A rule names when it fires (`event_upcoming`, `memory_changed`, or `timer`), what evidence to gather, how cautious to be (`suggest` asks you first, `notify` acts immediately, `ignore` mutes it), and what to do (a fixed notification or an agent run). See `docs/rules.md` for every field.
 
 Two good habits:
 
 - Start with `mode = "suggest"`. Promote to `notify` once you trust it.
 - Set a `cooldown` and, for `notify`, `quiet_hours` (e.g. `"22:00-07:00"`).
+
+## Scheduled standing rules
+
+A `timer` rule fires on a local-time schedule — every weekday at 08:00, every Sunday evening, or every few hours — which is how Mimir goes from reacting to calendar events to proactively checking in. For a weekday morning brief:
+
+```toml
+name = "timer.morning"
+[trigger]
+kind = "timer"
+schedule = "weekdays 08:00"
+[evidence]
+recall_query = "What do I know about today's plans and my preferences?"
+mental_model = "preferences"
+[policy]
+mode = "suggest"
+[action]
+type = "agent_run"
+goal = "Write a short brief for {{date}}."
+tools = ["memory_recall", "get_current_time"]
+notify_title = "Morning brief — {{date}}"
+```
+
+Schedules accept `HH:MM`, `weekdays HH:MM`, `weekends HH:MM`, `mon,thu 18:30`, or `every 6h`. Wall-clock schedules only fire within ten minutes of the scheduled time, so a daemon started later in the day does not replay a missed morning brief; each slot fires once. After editing the rule, run `mimir reload` — no restart needed.
 
 ## Memory hygiene
 

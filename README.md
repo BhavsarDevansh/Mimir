@@ -9,7 +9,7 @@ Named after the Norse god Mimir, the keeper of wisdom whose severed head preserv
 Mimir is being rebuilt around a simple division of labour:
 
 - **Hindsight is memory.** One personal memory bank holds everything Mimir and the other local agents know about the user: facts, observations, mental models, and documents. Mimir never re-implements a knowledge store.
-- **Mimir is agency.** It ingests structured signals (calendar today), subscribes to memory changes, decides whether something deserves attention with deterministic rules and scoring, and acts: a desktop notification, a queued suggestion for approval, or a bounded agent run that gathers evidence and writes a brief.
+- **Mimir is agency.** It ingests structured signals (calendar today, scheduled timer rules), subscribes to memory changes, decides whether something deserves attention with deterministic rules and scoring, and acts: a desktop notification, a queued suggestion for approval, or a bounded agent run that gathers evidence and writes a brief.
 
 The loop:
 
@@ -17,7 +17,7 @@ The loop:
 connectors ──▶ deterministic parse ──┬─▶ Hindsight retain (stable document id + tags)
                                      └─▶ typed operational record (calendar event)
                                                 │
-   scheduler ──── event.upcoming ───────────────┤
+   scheduler ──── event.upcoming / timer ───────┤
    Hindsight webhooks ── memory.changed ────────┤ triggers (deduped)
                                                 ▼
                                             rule match
@@ -35,6 +35,15 @@ connectors ──▶ deterministic parse ──┬─▶ Hindsight retain (stabl
 ```
 
 The reactive side — `mimir run "…"` and `mimir chat` — runs the same bounded agent harness with memory tools over the same bank.
+
+## What's next
+
+The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The next major steps:
+
+- **Recurring calendar events** — expand RRULE occurrences so recurring events trigger each time.
+- **Real actions beyond notifications** — CalDAV write-back, email drafts, Home Assistant.
+- **Ledger retention** — prune processed triggers, old webhook events, and stale decisions.
+- **Setup and ergonomics** — smoother `mimir init` and webhook wiring, rule dry-runs, richer example rules.
 
 ## Workspace
 

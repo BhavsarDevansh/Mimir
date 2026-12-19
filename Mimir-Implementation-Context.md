@@ -13,7 +13,7 @@ Read `docs/architecture.md` first for the design; `docs/rules.md` and `docs/cli.
 - `mimir/` — binary crate: clap CLI (`cli.rs`, `commands.rs`), daemon (`daemon.rs`), loopback HTTP API (`server.rs`), typed daemon client (`client.rs`), harness bridge (`harness_runner.rs`), ICS import helper (`calendar_import.rs`), end-to-end test (`tests/slice0_e2e.rs`).
 - `mimir-core/` — `config.rs` (config + env overrides + example TOML), `llm.rs` (OpenAI-compatible client), `harness.rs` (bounded tool loop), `tools/` (trait, registry, builtin tools).
 - `mimir-memory/` — `types.rs` (Mimir-owned memory types + validation), `conventions.rs` (document-id and namespaced tag helpers), `memory.rs` (`Memory` trait), `hindsight.rs` (REST adapter), `fake.rs` (in-memory double).
-- `mimir-agency/` — `trigger.rs`, `event.rs`, `rule.rs`, `scoring.rs`, `policy.rs`, `ledger.rs`, `engine.rs`, `actions.rs`, `feedback.rs`, `scheduler.rs`, `webhook.rs`, `clock.rs`, `error.rs`.
+- `mimir-agency/` — `trigger.rs`, `event.rs`, `rule.rs`, `schedule.rs`, `scoring.rs`, `policy.rs`, `ledger.rs`, `engine.rs`, `actions.rs`, `feedback.rs`, `scheduler.rs`, `webhook.rs`, `clock.rs`, `error.rs`.
 - `mimir-calendar/` — `ical.rs` (VEVENT parsing, UTC/TZID resolution), `caldav/` (CalDAV client, XML parsing).
 
 ## Standing rules

@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use mimir_agency::{
     AgencyEngine, Clock, Ledger, Notifier, RuleSet, SystemClock, SystemNotifier, Trigger,
-    due_event_triggers,
+    due_event_triggers, due_timer_triggers,
 };
 use mimir_memory::{HindsightMemory, Memory};
 use tokio::sync::{mpsc, watch};
@@ -247,6 +247,20 @@ async fn run_scheduler(
                 }
             }
             Err(e) => warn!(error = %e, "scheduler tick failed"),
+        }
+        // Timer rules are evaluated against the current rule set, so a reload
+        // picks up new or edited schedules on the next tick.
+        let timer_triggers =
+            due_timer_triggers(&engine.rules_snapshot(), now, clock.local_offset_secs());
+        for trigger in timer_triggers {
+            match engine.submit_trigger(&trigger).await {
+                Ok(true) => {
+                    info!(dedupe_key = %trigger.dedupe_key, "scheduler emitted timer trigger");
+                    let _ = trigger_tx.send(trigger);
+                }
+                Ok(false) => {}
+                Err(e) => warn!(error = %e, "failed to submit timer trigger"),
+            }
         }
         tokio::select! {
             _ = shutdown_rx.changed() => break,

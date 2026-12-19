@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AgencyError;
 use crate::policy::QuietHours;
+use crate::schedule::Schedule;
 use crate::trigger::{Trigger, TriggerPayload};
 
 fn default_true() -> bool {
@@ -33,6 +34,8 @@ pub enum RuleTriggerKind {
     EventUpcoming,
     /// Hindsight memory-change webhooks.
     MemoryChanged,
+    /// A scheduled time (standing rules such as a morning brief).
+    Timer,
 }
 
 /// The trigger half of a rule.
@@ -50,11 +53,17 @@ pub struct RuleTrigger {
     /// For `memory_changed`: subscribe to triggers carrying any of these tags.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// For `timer`: when to fire — `HH:MM` (daily local time),
+    /// `weekdays HH:MM`, `weekends HH:MM`, `mon,thu HH:MM`, or
+    /// `every <duration>` (UTC-aligned interval).
+    #[serde(default)]
+    pub schedule: Option<String>,
 }
 
 impl RuleTrigger {
-    /// Whether this trigger selector matches the trigger at time `now`.
-    pub fn matches(&self, trigger: &Trigger, now: DateTime<Utc>) -> bool {
+    /// Whether this trigger selector matches the trigger for rule `rule_name`
+    /// at time `now`.
+    pub fn matches(&self, rule_name: &str, trigger: &Trigger, now: DateTime<Utc>) -> bool {
         match (self.kind, &trigger.payload) {
             (RuleTriggerKind::EventUpcoming, TriggerPayload::EventUpcoming(payload)) => {
                 if let Some(kind) = &self.event_kind {
@@ -82,6 +91,8 @@ impl RuleTrigger {
                     self.tags.iter().any(|t| payload.tags.contains(t))
                 }
             }
+            // Each timer rule gets its own trigger, named after the rule.
+            (RuleTriggerKind::Timer, TriggerPayload::Timer(payload)) => payload.rule == rule_name,
             _ => false,
         }
     }
@@ -220,6 +231,30 @@ impl Rule {
                 ))
             })?;
         }
+        match self.trigger.kind {
+            RuleTriggerKind::Timer => {
+                let Some(schedule) = &self.trigger.schedule else {
+                    return Err(AgencyError::Rule(format!(
+                        "rule `{}` has trigger.kind = \"timer\" but no trigger.schedule",
+                        self.name
+                    )));
+                };
+                Schedule::parse(schedule).map_err(|e| {
+                    AgencyError::Rule(format!(
+                        "rule `{}` has invalid trigger.schedule: {e}",
+                        self.name
+                    ))
+                })?;
+            }
+            _ => {
+                if self.trigger.schedule.is_some() {
+                    return Err(AgencyError::Rule(format!(
+                        "rule `{}` sets trigger.schedule, which is only valid for kind = \"timer\"",
+                        self.name
+                    )));
+                }
+            }
+        }
         if let Some(cooldown) = &self.cooldown {
             parse_duration(cooldown).map_err(|e| {
                 AgencyError::Rule(format!("rule `{}` has invalid cooldown: {e}", self.name))
@@ -357,7 +392,7 @@ impl RuleSet {
     pub fn matching(&self, trigger: &Trigger, now: DateTime<Utc>) -> Vec<&Rule> {
         self.rules
             .iter()
-            .filter(|rule| rule.enabled && rule.trigger.matches(trigger, now))
+            .filter(|rule| rule.enabled && rule.trigger.matches(&rule.name, trigger, now))
             .collect()
     }
 }
@@ -388,6 +423,13 @@ pub fn template_vars(trigger: &Trigger, rule_name: &str) -> BTreeMap<&'static st
             vars.insert("event", m.event.clone());
             vars.insert("document_id", m.document_id.clone().unwrap_or_default());
             vars.insert("summary", m.summary.clone().unwrap_or_default());
+        }
+        TriggerPayload::Timer(t) => {
+            vars.insert("scheduled_for", t.scheduled_for.to_rfc3339());
+            vars.insert("date", t.scheduled_for.format("%A %-d %B %Y").to_string());
+            vars.insert("time", t.scheduled_for.format("%H:%M").to_string());
+            vars.insert("schedule", t.schedule.clone());
+            vars.insert("rule", t.rule.clone());
         }
     }
     vars
@@ -529,9 +571,9 @@ notify_title = "Upcoming flight: {{title}}"
         let in_window = event_trigger(5, "flight");
         let out_of_window = event_trigger(48, "flight");
         let wrong_kind = event_trigger(5, "appointment");
-        assert!(rule.trigger.matches(&in_window, now()));
-        assert!(!rule.trigger.matches(&out_of_window, now()));
-        assert!(!rule.trigger.matches(&wrong_kind, now()));
+        assert!(rule.trigger.matches(&rule.name, &in_window, now()));
+        assert!(!rule.trigger.matches(&rule.name, &out_of_window, now()));
+        assert!(!rule.trigger.matches(&rule.name, &wrong_kind, now()));
     }
 
     #[test]
@@ -564,7 +606,7 @@ body = "{{summary}}"
                 summary: None,
             }),
         );
-        assert!(rule.trigger.matches(&matching, now()));
+        assert!(rule.trigger.matches(&rule.name, &matching, now()));
         let other = Trigger::new(
             TriggerKind::Memory,
             "evt-2",
@@ -580,7 +622,106 @@ body = "{{summary}}"
                 summary: None,
             }),
         );
-        assert!(!rule.trigger.matches(&other, now()));
+        assert!(!rule.trigger.matches(&rule.name, &other, now()));
+    }
+
+    const TIMER_RULE: &str = r#"
+name = "timer.brief"
+[trigger]
+kind = "timer"
+schedule = "weekdays 08:00"
+[evidence]
+recall_query = "What should I know today?"
+recall_tags = ["dom:schedule"]
+mental_model = "preferences"
+[policy]
+mode = "suggest"
+[action]
+type = "agent_run"
+goal = "Write a brief for {{date}}."
+tools = ["memory_recall", "get_current_time"]
+notify_title = "Morning brief — {{date}}"
+"#;
+
+    #[test]
+    fn timer_rule_parses_and_validates_its_schedule() {
+        let rule = RuleSet::parse_rule(TIMER_RULE).unwrap();
+        assert_eq!(rule.trigger.kind, RuleTriggerKind::Timer);
+        assert_eq!(rule.trigger.schedule.as_deref(), Some("weekdays 08:00"));
+        assert_eq!(
+            Schedule::parse(rule.trigger.schedule.as_deref().unwrap()).unwrap(),
+            Schedule::parse("weekdays 08:00").unwrap()
+        );
+
+        let missing = TIMER_RULE.replace("schedule = \"weekdays 08:00\"\n", "");
+        assert!(matches!(
+            RuleSet::parse_rule(&missing),
+            Err(AgencyError::Rule(_))
+        ));
+        let bad = TIMER_RULE.replace("weekdays 08:00", "someday 08:00");
+        assert!(matches!(
+            RuleSet::parse_rule(&bad),
+            Err(AgencyError::Rule(_))
+        ));
+        let misplaced = SAMPLE_RULE.replace(
+            "kind = \"event_upcoming\"",
+            "kind = \"event_upcoming\"\nschedule = \"08:00\"",
+        );
+        assert!(matches!(
+            RuleSet::parse_rule(&misplaced),
+            Err(AgencyError::Rule(_))
+        ));
+    }
+
+    #[test]
+    fn timer_trigger_matches_only_its_own_rule() {
+        let rule = RuleSet::parse_rule(TIMER_RULE).unwrap();
+        let trigger = Trigger::new(
+            TriggerKind::Timer,
+            "timer:timer.brief:1766217600",
+            now(),
+            vec![],
+            TriggerPayload::Timer(crate::trigger::TimerFired {
+                rule: "timer.brief".into(),
+                schedule: "weekdays 08:00".into(),
+                scheduled_for: DateTime::parse_from_rfc3339("2026-12-21T08:00:00+13:00").unwrap(),
+            }),
+        );
+        assert!(rule.trigger.matches(&rule.name, &trigger, now()));
+        let other = RuleSet::parse_rule(&TIMER_RULE.replace("timer.brief", "timer.other")).unwrap();
+        assert!(!other.trigger.matches(&other.name, &trigger, now()));
+        assert!(
+            !rule
+                .trigger
+                .matches(&rule.name, &event_trigger(5, "flight"), now())
+        );
+    }
+
+    #[test]
+    fn timer_template_vars_use_local_time() {
+        let trigger = Trigger::new(
+            TriggerKind::Timer,
+            "timer:timer.brief:1766209200",
+            now(),
+            vec![],
+            TriggerPayload::Timer(crate::trigger::TimerFired {
+                rule: "timer.brief".into(),
+                schedule: "weekdays 08:00".into(),
+                scheduled_for: DateTime::parse_from_rfc3339("2026-12-21T08:00:00+13:00").unwrap(),
+            }),
+        );
+        let vars = template_vars(&trigger, "timer.brief");
+        assert_eq!(vars.get("time").map(String::as_str), Some("08:00"));
+        assert_eq!(
+            vars.get("date").map(String::as_str),
+            Some("Monday 21 December 2026")
+        );
+        assert_eq!(
+            vars.get("schedule").map(String::as_str),
+            Some("weekdays 08:00")
+        );
+        assert_eq!(vars.get("rule").map(String::as_str), Some("timer.brief"));
+        assert!(vars["scheduled_for"].starts_with("2026-12-21T08:00:00+13:00"));
     }
 
     #[test]

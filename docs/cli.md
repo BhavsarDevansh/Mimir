@@ -26,8 +26,8 @@ Both work without the daemon; they need only the config and Hindsight.
 | Command | Description |
 |---|---|
 | `mimir inbox [--all] [--limit N] [--json]` | Pending suggestions (or history with `--all`). |
-| `mimir approve <id> [--json]` | Deliver the suggestion, mark it executed, retain acceptance feedback. |
-| `mimir reject <id> [--json]` | Mark it rejected and retain rejection feedback. |
+| `mimir approve APPROVAL_ID [--json]` | Deliver the suggestion, mark it executed, retain acceptance feedback. |
+| `mimir reject APPROVAL_ID [--json]` | Mark it rejected and retain rejection feedback. |
 
 ## Rules
 
@@ -74,7 +74,7 @@ mimir events
 # wait for the scheduler or submit the trigger by hand:
 mimir trigger my-trigger.json
 mimir inbox
-mimir approve <id>
+mimir approve APPROVAL_ID
 mimir decisions
 ```
 

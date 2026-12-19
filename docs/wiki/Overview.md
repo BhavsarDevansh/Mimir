@@ -23,7 +23,7 @@ Each wake-up is checked against your rules. A matching rule gathers evidence fro
 mimir init
 ```
 
-This writes a config file and one example rule. Open the config and set your LLM (`base_url`, `api_key`, `model`). Confirm the Hindsight URL and bank.
+This writes a config file and one example rule and prints both paths (on macOS the config is `~/Library/Application Support/mimir/config.toml`; on Linux `~/.config/mimir/config.toml`). Open the config and set your LLM (`base_url`, `api_key`, `model`); confirm the Hindsight URL and bank.
 
 With Hindsight running:
 
@@ -39,10 +39,14 @@ The daemon stays in the background. Its log is `<data_dir>/mimir.log`.
 Import a calendar file, or sync a CalDAV calendar:
 
 ```bash
-mimir calendar import trip.ics
-# or, incrementally, with the password in an environment variable:
-CALDAV_PW=… mimir calendar sync --url https://caldav.example.com/cal/ \
-  --username me@example.com --password-env CALDAV_PW --account personal
+mimir calendar import path/to/your-trip.ics
+```
+
+Or sync a CalDAV calendar incrementally, with the password in an environment variable:
+
+```bash
+export CALDAV_PW='your-app-password'
+mimir calendar sync --url 'https://caldav.example.com/cal/' --username 'you@example.com' --password-env CALDAV_PW --account personal
 ```
 
 For every event in the file Mimir keeps two things: a memory document (what the event is, where, who, when) and a small typed record so the scheduler can notice the event approaching.
@@ -56,7 +60,7 @@ When a flight starts within 24 hours, the example rule `flight.prep` wakes up:
 
 ```bash
 mimir inbox
-mimir approve <id>
+mimir approve APPROVAL_ID
 ```
 
 Approving delivers the notification and records that you accepted it. Rejecting records that you didn't. Both records land back in memory as plain sentences, so Hindsight's consolidation can learn what you actually want over time. `mimir decisions` shows exactly why each suggestion happened: rule, score, reason, and the memories that were used.

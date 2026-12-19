@@ -241,6 +241,10 @@ async fn cmd_start(config_arg: Option<&PathBuf>) -> Result<()> {
         .append(true)
         .open(&log_path)
         .with_context(|| format!("opening log file {}", log_path.display()))?;
+    let config_existed = config_path.exists();
+    let rule_count = RuleSet::from_dir(&config.rules_dir())
+        .map(|set| set.len())
+        .unwrap_or(0);
     let exe = std::env::current_exe().context("locating the mimir executable")?;
     let mut command = std::process::Command::new(exe);
     command
@@ -259,6 +263,18 @@ async fn cmd_start(config_arg: Option<&PathBuf>) -> Result<()> {
                 "Mimir daemon started (pid {pid}) at {}.",
                 config.daemon.listen
             );
+            if !config_existed {
+                println!(
+                    "Note: no config file at {} — using defaults. Run `mimir init` and set your LLM credentials.",
+                    config_path.display()
+                );
+            }
+            if rule_count == 0 {
+                println!(
+                    "Note: no rules loaded from {} — run `mimir init` for an example rule.",
+                    config.rules_dir().display()
+                );
+            }
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1010,7 +1026,15 @@ async fn cmd_doctor(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
     let mut checks: Vec<(String, bool, String)> = Vec::new();
     let config = match Config::load_from(&path) {
         Ok(config) => {
-            checks.push(("config".into(), true, path.display().to_string()));
+            let detail = if path.exists() {
+                path.display().to_string()
+            } else {
+                format!(
+                    "{} (file not found — using defaults; run `mimir init`)",
+                    path.display()
+                )
+            };
+            checks.push(("config".into(), true, detail));
             Some(config)
         }
         Err(e) => {
@@ -1020,15 +1044,21 @@ async fn cmd_doctor(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
     };
     if let Some(config) = &config {
         match RuleSet::from_dir(&config.rules_dir()) {
-            Ok(set) => checks.push((
-                "rules".into(),
-                true,
-                format!(
-                    "{} rule(s) from {}",
-                    set.len(),
-                    config.rules_dir().display()
-                ),
-            )),
+            Ok(set) => {
+                let detail = if set.is_empty() {
+                    format!(
+                        "0 rule(s) from {} (none yet — run `mimir init` or add .toml files)",
+                        config.rules_dir().display()
+                    )
+                } else {
+                    format!(
+                        "{} rule(s) from {}",
+                        set.len(),
+                        config.rules_dir().display()
+                    )
+                };
+                checks.push(("rules".into(), true, detail));
+            }
             Err(e) => checks.push(("rules".into(), false, e.to_string())),
         }
         match admin_from_config(config) {
@@ -1049,20 +1079,14 @@ async fn cmd_doctor(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
             },
             Err(e) => checks.push(("hindsight".into(), false, e.to_string())),
         }
-        checks.push((
-            "llm".into(),
-            true,
-            format!(
-                "{} (model {}, api key {})",
-                config.llm.base_url,
-                config.llm.model,
-                if config.llm.api_key.trim().is_empty() {
-                    "not set"
-                } else {
-                    "set"
-                }
-            ),
-        ));
+        let key_set = !config.llm.api_key.trim().is_empty();
+        let llm_detail = format!(
+            "{} (model {}, api key {})",
+            config.llm.base_url,
+            config.llm.model,
+            if key_set { "set" } else { "not set" }
+        );
+        checks.push(("llm".into(), true, llm_detail));
         match DaemonClient::new(&config.daemon.listen) {
             Ok(client) => match client.status().await {
                 Ok(_) => checks.push((

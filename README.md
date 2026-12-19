@@ -50,30 +50,61 @@ The reactive side — `mimir run "…"` and `mimir chat` — runs the same bound
 
 Prerequisites: Rust 1.85+, and a running Hindsight API (default `http://127.0.0.1:8888`, bank `devansh`).
 
+Build and initialise:
+
 ```bash
 cargo build --release
-mimir init                          # writes ~/.config/mimir/config.toml + an example rule
-$EDITOR ~/.config/mimir/config.toml # set [llm] credentials; confirm [memory] bank/url
-mimir start                         # daemon in the background (logs in the data dir)
+./target/release/mimir init
+```
 
-# Bring in some calendar events (an .ics file, or a CalDAV calendar)
-mimir calendar import trip.ics
-# mimir calendar sync --url https://… --username you --password-env CALDAV_PW
+`mimir init` writes the config file and the example flight-preparation rule, and prints both paths. On macOS the config is `~/Library/Application Support/mimir/config.toml` with rules in `~/Library/Application Support/mimir/rules/`; on Linux they are `~/.config/mimir/config.toml` and `~/.config/mimir/rules/`. Edit the config: set the `[llm]` section (`base_url`, `api_key`, `model`) for your provider and confirm the `[memory]` section points at your Hindsight URL and bank.
 
-# Optional: subscribe Mimir to Hindsight memory-change webhooks
-# (set daemon.webhook_secret in the config first)
-mimir hooks register
+The examples below assume `mimir` is on your `PATH`; otherwise prefix each command with `./target/release/`.
 
-# The scheduler emits event.upcoming as events enter the look-ahead window; the
-# example rule drafts a brief into the inbox. Then:
+Start the daemon and check everything:
+
+```bash
+mimir start
+mimir doctor
+```
+
+Bring in calendar events from a real `.ics` export:
+
+```bash
+mimir calendar import path/to/your-trip.ics
+```
+
+Or sync a CalDAV calendar, with the password supplied through an environment variable:
+
+```bash
+export CALDAV_PW='your-app-password'
+mimir calendar sync --url 'https://caldav.example.com/cal/' --username 'you@example.com' --password-env CALDAV_PW --account personal
+```
+
+When an event enters the 24-hour look-ahead window the scheduler emits `event.upcoming`, the example rule drafts a brief into the inbox (`mimir inbox` prints each suggestion's id), and you decide:
+
+```bash
 mimir inbox
-mimir approve <id>                  # delivers the notification, retains acceptance
-mimir decisions                     # audit log: rule, score, reason, evidence ids
+mimir approve APPROVAL_ID
+mimir decisions
+```
 
-# Reactive harness — same memory, same tools
-mimir doctor                        # config, rules, Hindsight, LLM, daemon
+Optionally subscribe Mimir to Hindsight memory-change webhooks (set `daemon.webhook_secret` in the config first so deliveries can be verified):
+
+```bash
+mimir hooks register
+```
+
+The same memory and tools are available on demand from the harness:
+
+```bash
 mimir run "What do I know about my trip to Wellington?"
 mimir chat
+```
+
+Stop the daemon when you are done:
+
+```bash
 mimir stop
 ```
 
@@ -81,7 +112,7 @@ mimir stop
 
 ## Configuration
 
-`~/.config/mimir/config.toml` (override with `--config` or `MIMIR_CONFIG`). Every field has a default.
+`mimir init` writes the config to the platform config directory (macOS: `~/Library/Application Support/mimir/config.toml`; Linux: `~/.config/mimir/config.toml`); `mimir doctor` prints the actual path. Override it with `--config <path>` or `MIMIR_CONFIG`. Every field has a default.
 
 ```toml
 [llm]
@@ -104,6 +135,8 @@ notifications = "system"        # or "log" for headless machines
 # data_dir = "…"                # ledger.sqlite, mimir.log, mimir.pid
 # rules_dir = "…"               # one .toml file per rule
 ```
+
+Data — the SQLite ledger (`ledger.sqlite`), `mimir.log`, and `mimir.pid` — lives in the platform data directory: `~/Library/Application Support/mimir/` on macOS and `~/.local/share/mimir/` on Linux (override with `[paths] data_dir` or `MIMIR_DATA_DIR`). Rules live in the `rules/` subdirectory of the config directory (override with `[paths] rules_dir` or `MIMIR_RULES_DIR`).
 
 Environment overrides: `MIMIR_HINDSIGHT_URL`, `MIMIR_BANK`, `MIMIR_LLM_BASE_URL`, `MIMIR_LLM_MODEL`, `MIMIR_DATA_DIR`, `MIMIR_RULES_DIR`, `MIMIR_WEBHOOK_SECRET`, `MIMIR_CONFIG`.
 

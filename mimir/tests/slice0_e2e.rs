@@ -401,6 +401,58 @@ async fn harness_cli_run_and_chat_use_the_mock_llm() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn chat_remembers_each_turn_as_its_own_document() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mimir"))
+        .arg("--config")
+        .arg(&config)
+        .arg("chat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mimir chat");
+    {
+        let mut stdin = child.stdin.take().expect("chat stdin");
+        stdin
+            .write_all(b"hello there\nwhat about now?\nexit\n")
+            .await
+            .unwrap();
+    }
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success(), "chat failed: {}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("could not retain"),
+        "chat retain warned: {}",
+        stderr(&output)
+    );
+
+    let requests = server.received_requests().await.expect("requests");
+    let retains: Vec<Value> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/v1/default/banks/devansh/memories")
+        .map(|r| serde_json::from_slice::<Value>(&r.body).expect("retain body"))
+        .collect();
+    assert_eq!(retains.len(), 2, "one retain per turn: {retains:?}");
+    let mut ids = Vec::new();
+    for body in &retains {
+        let items = body["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "one item per turn: {body}");
+        ids.push(items[0]["document_id"].as_str().unwrap().to_string());
+    }
+    assert_ne!(ids[0], ids[1], "document ids must differ per turn: {ids:?}");
+    assert!(
+        ids.iter().all(|id| id.starts_with("mimir:chat:")),
+        "{ids:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn hooks_cli_manages_hindsight_webhooks() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

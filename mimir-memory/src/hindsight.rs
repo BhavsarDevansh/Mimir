@@ -286,6 +286,13 @@ fn raw_to_evidence(raw: RawRecallResult) -> Evidence {
 impl Memory for HindsightMemory {
     async fn retain(&self, doc: RetainDoc) -> Result<RetainReceipt, MemoryError> {
         doc.validate()?;
+        if doc.items.len() > 1 && !doc.wait {
+            return Err(MemoryError::Invalid(format!(
+                "document `{}` has {} items but wait=false; Hindsight only folds several items into one document in a synchronous retain (wait=true)",
+                doc.document_id,
+                doc.items.len()
+            )));
+        }
         let document_id = doc.document_id.clone();
         let items: Vec<Value> = doc
             .items
@@ -493,6 +500,21 @@ mod tests {
         assert_eq!(receipt.operation_id.as_deref(), Some("op-1"));
         assert_eq!(receipt.items_count, 1);
         assert!(receipt.accepted_async);
+    }
+
+    #[tokio::test]
+    async fn retain_rejects_multi_item_async_documents_before_calling_hindsight() {
+        let server = MockServer::start().await;
+        let mem = adapter(&server);
+        let doc = RetainDoc::new("mimir:chat:session-1")
+            .item(crate::types::RetainItem::new("first"))
+            .item(crate::types::RetainItem::new("second"));
+        let err = mem.retain(doc).await.unwrap_err();
+        assert!(matches!(err, MemoryError::Invalid(_)), "{err:?}");
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "must not call Hindsight with a duplicate-document_id batch"
+        );
     }
 
     #[tokio::test]

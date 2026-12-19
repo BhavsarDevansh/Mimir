@@ -427,7 +427,7 @@ async fn cmd_chat(config_arg: Option<&PathBuf>, no_remember: bool) -> Result<()>
     let memory = memory_from_config(&config)?;
     let harness = build_harness(&config, memory.clone(), true)?;
     let session_id = Uuid::new_v4().to_string();
-    let mut transcript: Vec<(String, String)> = Vec::new();
+    let mut turn: u32 = 0;
     println!("Mimir chat — type a message, `exit` or EOF to quit.");
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
@@ -459,22 +459,24 @@ async fn cmd_chat(config_arg: Option<&PathBuf>, no_remember: bool) -> Result<()>
             Ok(outcome) => {
                 println!("{}\n", outcome.text);
                 if !no_remember {
-                    transcript.push((task, outcome.text));
-                    let doc_id = document_id("chat", &session_id);
-                    let mut doc = RetainDoc::new(doc_id)
+                    // One document per exchange, with its own id: Hindsight
+                    // rejects batches that repeat a document_id, and each
+                    // exchange only needs processing once.
+                    turn += 1;
+                    let doc_id = document_id("chat", &format!("{session_id}-{turn}"));
+                    let doc = RetainDoc::new(doc_id)
                         .tag(tag::source("chat"))
-                        .tag(tag::kind("conversation"));
-                    for (user, assistant) in &transcript {
-                        doc = doc.item(
+                        .tag(tag::kind("conversation"))
+                        .item(
                             RetainItem::new(format!(
-                                "User said: {user}\nMimir answered: {assistant}"
+                                "User said: {task}\nMimir answered: {}",
+                                outcome.text
                             ))
-                            .with_context("Chat session with Mimir")
+                            .with_context("Chat turn with Mimir")
                             .with_timestamp(Utc::now()),
                         );
-                    }
                     if let Err(e) = memory.retain(doc).await {
-                        eprintln!("warning: could not retain chat session: {e}");
+                        eprintln!("warning: could not retain chat turn: {e}");
                     }
                 }
             }

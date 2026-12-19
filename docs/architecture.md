@@ -124,7 +124,7 @@ Builtin tools: `memory_recall`, `memory_reflect`, `memory_remember`, `get_curren
 
 Daemon-triggered runs (`AgentRunner`) get the subset of tools the rule allows, the rule's rendered goal, and a context pack built from the gathered evidence plus the preference mental model content. If a rule's tool list is empty, the default tool set is used; if no listed tool is registered, the run fails clearly.
 
-The CLI `run`/`chat` path uses the full registry and prepends a preference-mental-model context block when the `preferences` model exists (a 404 is silently ignored). Chat retains the growing transcript as one `mimir:chat:<session>` document (unless `--no-remember`).
+The CLI `run`/`chat` path uses the full registry and prepends a preference-mental-model context block when the `preferences` model exists (a 404 is silently ignored). Chat retains each exchange as its own document, `mimir:chat:<session>-<turn>` (unless `--no-remember`), so Hindsight never sees a batch with a repeated `document_id` and each exchange is extracted once.
 
 ## Security notes
 

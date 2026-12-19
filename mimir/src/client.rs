@@ -1,6 +1,6 @@
 //! HTTP client for talking to the running daemon.
 
-use mimir_agency::{Approval, CalendarEvent, DecisionRecord, Trigger};
+use mimir_agency::{Approval, CalendarDeletion, CalendarEvent, DecisionRecord, Trigger};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -137,12 +137,16 @@ impl DaemonClient {
             .map_err(|e| ClientError::Decode(e.to_string()))
     }
 
-    /// `POST /ingest/calendar`.
-    pub async fn ingest_calendar(&self, events: &[CalendarEvent]) -> Result<Value, ClientError> {
+    /// `POST /ingest/calendar`: upsert events and propagate deletions.
+    pub async fn ingest_calendar(
+        &self,
+        events: &[CalendarEvent],
+        deleted: &[CalendarDeletion],
+    ) -> Result<Value, ClientError> {
         self.request_json(
             reqwest::Method::POST,
             "/ingest/calendar",
-            Some(json!({ "events": events })),
+            Some(json!({ "events": events, "deleted": deleted })),
         )
         .await
     }

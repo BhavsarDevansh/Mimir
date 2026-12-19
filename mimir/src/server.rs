@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use mimir_agency::webhook::{HindsightWebhookEvent, verify_signature};
-use mimir_agency::{AgencyError, CalendarEvent, RuleSet, Trigger};
+use mimir_agency::{AgencyError, CalendarDeletion, CalendarEvent, RuleSet, Trigger};
 use mimir_memory::Memory;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -161,7 +161,10 @@ async fn reject(
 
 #[derive(Debug, Deserialize)]
 struct CalendarIngestRequest {
+    #[serde(default)]
     events: Vec<CalendarEvent>,
+    #[serde(default)]
+    deleted: Vec<CalendarDeletion>,
 }
 
 async fn ingest_calendar(
@@ -169,22 +172,47 @@ async fn ingest_calendar(
     Json(request): Json<CalendarIngestRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let now = Utc::now();
+    let ledger = state.engine.ledger();
     let mut stored = 0usize;
-    let mut skipped_cancelled = 0usize;
+    let mut cancelled = 0usize;
+    let mut deleted_count = 0usize;
+
     for event in request.events {
         if event.is_cancelled() {
-            skipped_cancelled += 1;
+            // A cancellation update tombstones the stored record and its
+            // memory document, so a cancelled event stops being triggered.
+            cancelled += 1;
+            if let Some(existing) = ledger.event_by_id(&event.id).await? {
+                state.memory.delete_document(&existing.document_id).await?;
+                ledger.delete_event(&existing.id).await?;
+            }
             continue;
         }
         // Retain first: if memory is unreachable, nothing is stored and the
         // import can be retried cleanly.
         state.memory.retain(event.to_retain_doc()).await?;
-        state.engine.ledger().upsert_event(&event, now).await?;
+        ledger.upsert_event(&event, now).await?;
         stored += 1;
     }
+
+    for deletion in request.deleted {
+        let Some(existing) = ledger
+            .event_by_href(&deletion.account, &deletion.href)
+            .await?
+        else {
+            continue;
+        };
+        // Same ordering as retain: remove the memory document first so a
+        // failure leaves the event row in place for the next sync to retry.
+        state.memory.delete_document(&existing.document_id).await?;
+        ledger.delete_event(&existing.id).await?;
+        deleted_count += 1;
+    }
+
     Ok(Json(json!({
         "stored": stored,
-        "skipped_cancelled": skipped_cancelled,
+        "cancelled": cancelled,
+        "deleted": deleted_count,
     })))
 }
 
@@ -264,6 +292,15 @@ async fn hindsight_webhook(
             format!("invalid webhook body: {e}"),
         )
     })?;
+    // Webhooks are per-bank, but guard against a delivery meant for another
+    // bank reaching this daemon's memory context.
+    if !event.bank_id.is_empty() && event.bank_id != state.config.memory.bank {
+        return Ok(Json(json!({
+            "ok": true,
+            "ignored": true,
+            "reason": "bank mismatch",
+        })));
+    }
     let now = Utc::now();
     let fresh = state
         .engine
@@ -609,6 +646,7 @@ body = "{{summary}}"
             account: "default".into(),
             source: "calendar:default".into(),
             key: "uid-9".into(),
+            href: Some("/cal/e9.ics".into()),
             uid: Some("uid-9".into()),
             title: "Flight NZ123".into(),
             starts_at: chrono::DateTime::parse_from_rfc3339("2026-12-19T17:00:00Z")
@@ -640,7 +678,8 @@ body = "{{summary}}"
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["stored"], 1);
-        assert_eq!(body["skipped_cancelled"], 1);
+        assert_eq!(body["cancelled"], 1);
+        assert_eq!(body["deleted"], 0);
         assert!(
             rig.memory
                 .document("mimir:calendar:default:uid-9")
@@ -657,6 +696,130 @@ body = "{{summary}}"
         assert_eq!(body["events"].as_array().unwrap().len(), 1);
         event.status = None;
         assert_eq!(body["events"][0]["title"], event.title);
+        assert_eq!(body["events"][0]["href"], "/cal/e9.ics");
+
+        // A cancelled update removes the stored record and its memory doc.
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/ingest/calendar",
+            Some(json!({"events": [{
+                "id": "calendar:default:uid-9",
+                "account": "default",
+                "source": "calendar:default",
+                "key": "uid-9",
+                "uid": "uid-9",
+                "title": "Flight NZ123",
+                "starts_at": "2026-12-19T17:00:00Z",
+                "status": "CANCELLED",
+                "event_kind": "flight",
+                "document_id": "mimir:calendar:default:uid-9"
+            }]})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["stored"], 0);
+        assert_eq!(body["cancelled"], 1);
+        assert!(
+            rig.memory
+                .document("mimir:calendar:default:uid-9")
+                .is_none()
+        );
+        let (_, body) = call(&app, "GET", "/events", None, &[]).await;
+        assert!(body["events"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn calendar_ingest_propagates_server_deletions() {
+        let rig = test_rig(None, false).await;
+        let app = router(rig.state);
+        let event = json!({
+            "id": "calendar:default:uid-9",
+            "account": "default",
+            "source": "calendar:default",
+            "key": "uid-9",
+            "href": "/cal/e9.ics",
+            "uid": "uid-9",
+            "title": "Flight NZ123",
+            "starts_at": "2026-12-19T17:00:00Z",
+            "status": "CONFIRMED",
+            "event_kind": "flight",
+            "document_id": "mimir:calendar:default:uid-9"
+        });
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/ingest/calendar",
+            Some(json!({"events": [event]})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            rig.memory
+                .document("mimir:calendar:default:uid-9")
+                .is_some()
+        );
+
+        // A deletion for another account does nothing.
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/ingest/calendar",
+            Some(json!({"deleted": [{"account": "work", "href": "/cal/e9.ics"}]})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["deleted"], 0);
+        let (_, body) = call(&app, "GET", "/events", None, &[]).await;
+        assert_eq!(body["events"].as_array().unwrap().len(), 1);
+
+        // The matching account deletes the ledger row and memory document.
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/ingest/calendar",
+            Some(json!({"deleted": [{"account": "default", "href": "/cal/e9.ics"}]})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["deleted"], 1);
+        assert!(
+            rig.memory
+                .document("mimir:calendar:default:uid-9")
+                .is_none()
+        );
+        let (_, body) = call(&app, "GET", "/events", None, &[]).await;
+        assert!(body["events"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hindsight_webhook_ignores_other_banks() {
+        let rig = test_rig(Some("s3cret"), true).await;
+        let app = router(rig.state);
+        let payload = br#"{
+            "event_id": "evt-other",
+            "event": "retain.completed",
+            "bank_id": "someone-else",
+            "data": {"tags": ["dom:travel"]}
+        }"#;
+        let signature = mimir_agency::webhook::sign_v1("s3cret", payload);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/hooks/hindsight")
+            .header("x-hindsight-signature", signature)
+            .body(Body::from(payload.to_vec()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["ignored"], true);
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_string_contains, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn free_port() -> u16 {
@@ -690,6 +690,105 @@ END:VCALENDAR</cal:calendar-data>
         stderr(&missing).contains("CAL_TEST_PW"),
         "{}",
         stderr(&missing)
+    );
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caldav_sync_propagates_server_deletions() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(
+            r"^/v1/default/banks/devansh/documents/mimir:calendar:personal:e1%40example\.com$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"deleted": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let changed_body = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/cal/e1.ics</d:href>
+    <d:propstat><d:prop><d:getetag>"etag-1"</d:getetag>
+    <cal:calendar-data>BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:e1@example.com
+SUMMARY:Flight NZ123 to Wellington
+DTSTART:20261225T090000Z
+LOCATION:Auckland Airport
+END:VEVENT
+END:VCALENDAR</cal:calendar-data>
+    </d:prop></d:propstat>
+  </d:response>
+  <d:sync-token>tok-1</d:sync-token>
+</d:multistatus>"#;
+    Mock::given(method("REPORT"))
+        .and(path("/cal/"))
+        .and(body_string_contains("<d:sync-token/>"))
+        .respond_with(ResponseTemplate::new(207).set_body_string(changed_body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let deleted_body = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/cal/e1.ics</d:href>
+    <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:response>
+  <d:sync-token>tok-2</d:sync-token>
+</d:multistatus>"#;
+    Mock::given(method("REPORT"))
+        .and(path("/cal/"))
+        .and(body_string_contains("<d:sync-token>tok-1</d:sync-token>"))
+        .respond_with(ResponseTemplate::new(207).set_body_string(deleted_body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+    let caldav_url = format!("{}/cal/", server.uri());
+    let sync_args = [
+        "calendar",
+        "sync",
+        "--url",
+        &caldav_url,
+        "--username",
+        "me@example.com",
+        "--password-env",
+        "CAL_TEST_PW",
+        "--account",
+        "personal",
+    ];
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+
+    let first = run_mimir_env(&config, &sync_args, &[("CAL_TEST_PW", "app-password")]).await;
+    assert!(first.status.success(), "sync failed: {}", stderr(&first));
+    let events_out = run_mimir(&config, &["events", "--json"]).await;
+    let events = json_output(&events_out).await;
+    assert_eq!(events.as_array().unwrap().len(), 1);
+
+    let second = run_mimir_env(&config, &sync_args, &[("CAL_TEST_PW", "app-password")]).await;
+    assert!(second.status.success(), "sync failed: {}", stderr(&second));
+    assert!(
+        stdout(&second).contains("removed 1 event(s)"),
+        "{}",
+        stdout(&second)
+    );
+    let events_out = run_mimir(&config, &["events", "--json"]).await;
+    let events = json_output(&events_out).await;
+    assert!(
+        events.as_array().unwrap().is_empty(),
+        "deleted event should be gone: {events}"
     );
 
     let stop = run_mimir(&config, &["stop"]).await;

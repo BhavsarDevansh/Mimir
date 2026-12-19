@@ -20,7 +20,7 @@ mimir (binary: CLI + daemon + HTTP API)
 
 ## The memory boundary
 
-`mimir-memory::Memory` has four verbs, all in Mimir-owned types:
+`mimir-memory::Memory` has five verbs, all in Mimir-owned types:
 
 ```rust
 trait Memory {
@@ -28,16 +28,17 @@ trait Memory {
     async fn recall(&self, query: RecallQuery) -> Result<Vec<Evidence>, MemoryError>;
     async fn reflect(&self, query: ReflectQuery) -> Result<Reflection, MemoryError>;
     async fn mental_model(&self, id: &str) -> Result<Option<MentalModel>, MemoryError>;
+    async fn delete_document(&self, document_id: &str) -> Result<(), MemoryError>;
 }
 ```
 
-`HindsightMemory` maps these to the Hindsight REST API: `POST /v1/default/banks/{bank}/memories`, `/memories/recall`, `/reflect`, and `GET /mental-models/{id}`. `FakeMemory` is an in-memory double used across the test suite (replace-by-document-id, tag filtering, word-overlap ranking).
+`HindsightMemory` maps these to the Hindsight REST API: `POST /v1/default/banks/{bank}/memories`, `/memories/recall`, `/reflect`, `GET /mental-models/{id}`, and `DELETE /documents/{document_id}` (document ids are percent-encoded as a path segment; a 404 counts as success because deletion is idempotent). `FakeMemory` is an in-memory double used across the test suite (replace-by-document-id, tag filtering, word-overlap ranking, deletion).
 
 ### Conventions (`mimir-memory::conventions`)
 
 The personal bank is shared with other agents, so every Mimir write follows two rules:
 
-- **Document ids** are `mimir:<source>:<stable-id>` (e.g. `mimir:calendar:default:uid-1`, `mimir:feedback:<approval-id>`, `mimir:chat:<session-id>`). Hindsight's `replace` update mode is the default, so re-syncing replaces the document instead of duplicating.
+- **Document ids** are `mimir:<source>:<stable-id>` (e.g. `mimir:calendar:default:uid-1`, `mimir:feedback:<approval-id>`, `mimir:chat:<session-id>-<turn>`). Hindsight's `replace` update mode is the default, so re-syncing replaces the document instead of duplicating.
 - **Tags** are namespaced lowercase slugs: `src:` (calendar, hindsight, chat, mimir), `dom:` (travel, schedule), `kind:` (flight, event, conversation), `ent:` (an entity, e.g. `ent:alice-smith`), `outcome:` (accepted, rejected, delivered), `rule:` (the rule that acted), `feedback:` (the feedback kind).
 
 **Retention hygiene.** `RetainItem::content` is human prose only. Bookkeeping (ids, kinds, accounts, rule names) goes in `context` or `metadata`. Hindsight's extraction treats content as things to remember about the user; anything shaped like agent bookkeeping in content gets extracted as a user fact. `RetainDoc::validate()` rejects empty content, empty documents, and whitespace in ids or tags before a network call is made.
@@ -46,10 +47,10 @@ The personal bank is shared with other agents, so every Mimir write follows two 
 
 A `Trigger` is a unique id, a family (`timer` / `connector` / `memory`), a `dedupe_key`, subscription `tags`, and a typed payload:
 
-- `event_upcoming`: from the calendar scheduler. Fields: event id, title, start/end, location, kind (`flight` / `appointment`), attendees, document id. Dedupe key `event.upcoming:<event-id>` — an event produces one upcoming trigger.
+- `event_upcoming`: from the calendar scheduler. Fields: event id, title, start/end, location, kind (`flight` / `appointment`), attendees, document id. Dedupe key `event.upcoming:<event-id>:<starts_at unix seconds>` — an event produces one upcoming trigger per scheduled start time, so rescheduling it fires again at the new time.
 - `memory_changed`: from Hindsight webhooks. Carries event type, bank, operation id, status, document id, tags, and a short summary. Dedupe key = Hindsight's `event_id`.
 
-Triggers are inserted into the ledger with a unique `dedupe_key`; a duplicate submit is ignored. The daemon processes them on a single worker task and marks them processed; triggers left unprocessed before a shutdown are re-queued at startup.
+Triggers are inserted into the ledger with a unique `dedupe_key`; a duplicate submit is ignored. The daemon worker processes up to `daemon.worker_concurrency` triggers at once (default 4) and marks each processed; triggers left unprocessed before a shutdown are re-queued at startup. Evaluations of the same rule are serialized with a per-rule async lock, so two triggers matching one rule cannot both pass the cooldown check and fire twice; different rules run concurrently.
 
 ## Rules, scoring, policy
 
@@ -67,13 +68,15 @@ Every evaluated rule produces a `DecisionRecord` (rule name + version, score, ou
 
 Approvals are the user's inbox: pending, executed, rejected, or failed. `approve` delivers the stored `DeliverAction`, marks the approval executed, and retains a feedback document (`mimir:feedback:<approval-id>`, tags `outcome:accepted`, `rule:<name>`) with plain prose about what the user approved. `reject` retains the rejection (`outcome:rejected`) and delivers nothing. Automatic notifications also retain a feedback document (`outcome:delivered`). Hindsight's consolidation can then synthesize observations and refresh preference mental models from this feedback.
 
+A decision on an approval is claimed in-process before any await and the status write is a conditional transition (`pending → executed/rejected/failed`), so concurrent approve/reject requests on the same suggestion deliver at most once; the second gets a 409 conflict (or `InvalidState` from the engine).
+
 ## Operational ledger (`mimir-agency::ledger`)
 
 A small SQLite database at `<data_dir>/ledger.sqlite` (WAL). It stores only what the system needs to run safely — never knowledge:
 
 | Table | Purpose |
 |---|---|
-| `events` | Typed calendar records (minimal fields a rule keys on) + `triggered_at`. |
+| `events` | Typed calendar records (minimal fields a rule keys on), plus `href` (CalDAV resource href, used to match server-reported deletions) and `triggered_at`. Re-upserting an event keeps `triggered_at` unless `starts_at` changed. |
 | `triggers` | Deduped trigger inbox (`dedupe_key` unique) + processed marker. Payload stored as JSON. |
 | `decisions` | Audit: trigger, rule, version, score, outcome, reason, evidence JSON. |
 | `approvals` | Inbox: title, body, status, deliver action JSON, evidence JSON, timestamps. |
@@ -81,17 +84,18 @@ A small SQLite database at `<data_dir>/ledger.sqlite` (WAL). It stores only what
 | `webhook_events` | Hindsight webhook `event_id` dedupe. |
 | `kv` | Cursors (the per-account CalDAV `sync-token`). |
 
-Timestamps are stored as RFC 3339 text. All queries are parameterised; the schema is applied idempotently at open.
+Timestamps are stored as RFC 3339 text. All queries are parameterised; the schema is applied idempotently at open, and `Ledger::open` runs small column migrations (e.g. adding `events.href`) for ledgers created by earlier versions.
 
 ## Scheduler
 
-Every `daemon.scheduler_interval_secs` (and once at startup), the scheduler asks the ledger for non-cancelled events with `starts_at` in `(now, now + calendar_lookahead_hours]` that have never been triggered. Each becomes an `event.upcoming` trigger; the engine submit dedupes by key, and the event is marked triggered. If submit fails the event stays untriggered and is retried next tick.
+Every `daemon.scheduler_interval_secs` (and once at startup), the scheduler asks the ledger for non-cancelled events with `starts_at` in `(now, now + calendar_lookahead_hours]` that have never been triggered. Each becomes an `event.upcoming` trigger; the engine submit dedupes by key, and the event is marked triggered. If submit fails the event stays untriggered and is retried next tick. When a sync moves an event's `starts_at`, `upsert_event` clears `triggered_at` and the start-time component of the dedupe key makes the new time a fresh trigger; an unchanged re-sync keeps the event triggered.
 
 ## Hindsight webhook receiver
 
 `POST /hooks/hindsight` accepts Hindsight's `retain.completed`, `consolidation.completed`, and `memory_defense.triggered` deliveries:
 
 - If `daemon.webhook_secret` is set, the receiver verifies `X-Hindsight-Signature-V2` (`t=<unix>,v1=<hex>` over `<timestamp>.<body>`, ±300 s tolerance) when present, falling back to `X-Hindsight-Signature` (`sha256=<hex>` over the raw body) when only v1 is sent — a stale v2 is never rescued by a valid v1. Both use constant-time MAC verification. Missing/malformed signatures return 401.
+- Deliveries whose `bank_id` differs from `memory.bank` are ignored (`{"ignored": true}`) rather than entering this daemon's memory context.
 - Event ids are deduped in `webhook_events` (a retry returns `{"duplicate": true}`).
 - The event is converted to a `memory_changed` trigger carrying the document's tags, so rules can subscribe to tags of interest (`trigger.tags` intersects the event's tags). An extra `src:hindsight` tag is added.
 
@@ -106,8 +110,8 @@ Loopback HTTP on `daemon.listen` (default `127.0.0.1:7777`), no auth beyond loop
 | `GET /status` | Version, bank, rules count, pending approvals. |
 | `POST /shutdown` | Graceful shutdown (also Ctrl-C / SIGTERM). |
 | `GET /inbox` | Pending approvals (`?all=true&limit=N` for history). |
-| `POST /approve/{id}` · `POST /reject/{id}` | Decide a suggestion. 404 unknown, 409 not pending. |
-| `POST /ingest/calendar` | Retain each non-cancelled event's document, then upsert the typed record. Retain-first means a Hindsight outage leaves nothing half-imported. |
+| `POST /approve/{id}` · `POST /reject/{id}` | Decide a suggestion. 404 unknown, 409 not pending or already being decided. |
+| `POST /ingest/calendar` | Body `{events, deleted}`. Retain each non-cancelled event's document, then upsert the typed record; a cancelled event tombstones the stored record and deletes its memory document; each `deleted` entry (`{account, href}`) does the same for a server-reported deletion. Memory is changed first, so a Hindsight outage leaves the record in place for a retry. Response: `{stored, cancelled, deleted}`. |
 | `GET /events` | Stored calendar events. |
 | `GET /decisions?limit=N` | Audit log with evidence. |
 | `POST /trigger` | Submit a trigger JSON (manual/testing). |
@@ -136,7 +140,7 @@ The CLI `run`/`chat` path uses the full registry and prepends a preference-menta
 
 ## Deliberate simplifications (slice 0)
 
-- One worker processes triggers sequentially; a slow `recall` blocks later triggers. Bounded concurrency is a follow-up.
+- Recurring calendar events are stored as one record per VEVENT (the first occurrence); RRULE expansion is a follow-up.
 - Hindsight `recall` latency is dominated by its local cross-encoder reranker (measured 14–33 s at `mid` on this machine, roughly proportional to the candidate count); Mimir defaults recall to `low` and bounds every harness run by `agent.max_seconds`, while the preference mental model gives the harness a cheap standing-context path.
 - Calendar ingestion is an `.ics` import plus `mimir calendar sync` (CalDAV sync-collection with a stored cursor; server-reported deletions are not propagated yet, and recurring events are stored as one record).
 - Actions are `notify` and `agent_run`; calendar write-back, Home Assistant, and email remain future capabilities.

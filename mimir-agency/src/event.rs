@@ -59,6 +59,15 @@ pub fn classify_event(title: &str, location: Option<&str>) -> EventKind {
     }
 }
 
+/// A CalDAV resource the server reported as deleted since the last sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarDeletion {
+    /// Source account (matches [`CalendarEvent::account`]).
+    pub account: String,
+    /// Resource href reported as deleted.
+    pub href: String,
+}
+
 /// The operational record of a calendar event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CalendarEvent {
@@ -70,6 +79,12 @@ pub struct CalendarEvent {
     pub source: String,
     /// The source item's stable key (VEVENT UID, else a derived key).
     pub key: String,
+    /// CalDAV resource href, when the event came from a CalDAV sync.
+    ///
+    /// The href is how a server reports deletions, so it is kept alongside
+    /// the VEVENT-derived identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
     /// The VEVENT UID, if the source had one.
     #[serde(default)]
     pub uid: Option<String>,
@@ -107,7 +122,10 @@ pub struct CalendarEvent {
 impl CalendarEvent {
     /// Build an operational record from a parsed `VEVENT`.
     ///
-    /// Returns `None` when the event has no start time (nothing to schedule).
+    /// `href_fallback` is the CalDAV resource href when the event came from a
+    /// sync: it is recorded as the event's `href` (so later deletions can be
+    /// matched) and used as key fallback when the VEVENT has no UID. Returns
+    /// `None` when the event has no start time (nothing to schedule).
     pub fn from_vevent(
         vevent: &RawVEvent,
         account: &str,
@@ -135,6 +153,7 @@ impl CalendarEvent {
             account,
             source,
             key,
+            href: href_fallback.map(str::to_string),
             uid: vevent.uid.clone(),
             title,
             starts_at,

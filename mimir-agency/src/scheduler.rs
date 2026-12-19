@@ -11,8 +11,10 @@ use crate::trigger::{EventUpcoming, Trigger, TriggerKind, TriggerPayload};
 
 /// Build the `event.upcoming` trigger for a calendar event.
 ///
-/// The dedupe key is `event.upcoming:<event id>`, so an event only ever
-/// produces one upcoming trigger even if the scheduler ticks repeatedly.
+/// The dedupe key is `event.upcoming:<event id>:<starts_at unix seconds>`, so
+/// an event produces one upcoming trigger per scheduled start time even if the
+/// scheduler ticks repeatedly — and a rescheduled event fires again at its new
+/// time.
 pub fn upcoming_event_trigger(event: &CalendarEvent, now: DateTime<Utc>) -> Trigger {
     let payload = TriggerPayload::EventUpcoming(EventUpcoming {
         event_id: event.id.clone(),
@@ -26,7 +28,11 @@ pub fn upcoming_event_trigger(event: &CalendarEvent, now: DateTime<Utc>) -> Trig
     });
     Trigger::new(
         TriggerKind::Connector,
-        format!("event.upcoming:{}", event.id),
+        format!(
+            "event.upcoming:{}:{}",
+            event.id,
+            event.starts_at.timestamp()
+        ),
         now,
         event.tags(),
         payload,
@@ -90,7 +96,11 @@ mod tests {
             .unwrap();
         assert_eq!(triggers.len(), 1);
         let trigger = &triggers[0];
-        assert_eq!(trigger.dedupe_key, "event.upcoming:calendar:default:uid-1");
+        let expected_start = at("2026-12-20T09:00:00Z").timestamp();
+        assert_eq!(
+            trigger.dedupe_key,
+            format!("event.upcoming:calendar:default:uid-1:{expected_start}")
+        );
         assert!(trigger.tags.contains(&"kind:flight".to_string()));
         match &trigger.payload {
             TriggerPayload::EventUpcoming(p) => {
@@ -100,5 +110,19 @@ mod tests {
             }
             other => panic!("expected event_upcoming, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn rescheduled_event_produces_a_new_dedupe_key() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-19T12:00:00Z");
+        let first = upcoming_event_trigger(&event("2026-12-20T09:00:00Z"), now);
+        let second = upcoming_event_trigger(&event("2026-12-20T11:00:00Z"), now);
+        assert_ne!(first.dedupe_key, second.dedupe_key);
+        assert!(ledger.insert_trigger(&first, now).await.unwrap());
+        assert!(
+            ledger.insert_trigger(&second, now).await.unwrap(),
+            "a rescheduled event must be able to trigger again"
+        );
     }
 }

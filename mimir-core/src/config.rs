@@ -157,6 +157,8 @@ pub struct DaemonConfig {
     pub calendar_lookahead_hours: u32,
     /// Scheduler tick interval, in seconds.
     pub scheduler_interval_secs: u64,
+    /// Maximum triggers processed concurrently by the worker.
+    pub worker_concurrency: usize,
     /// How notifications are delivered.
     pub notifications: NotificationMode,
 }
@@ -168,6 +170,7 @@ impl Default for DaemonConfig {
             webhook_secret: None,
             calendar_lookahead_hours: 24,
             scheduler_interval_secs: 20,
+            worker_concurrency: 4,
             notifications: NotificationMode::System,
         }
     }
@@ -335,6 +338,8 @@ max_calls_per_tool = 3
 listen = "127.0.0.1:7777"
 calendar_lookahead_hours = 24
 scheduler_interval_secs = 20
+# Maximum triggers processed concurrently (same-rule triggers are serialized)
+worker_concurrency = 4
 # "system" (OS notifications) or "log" (headless)
 notifications = "system"
 # webhook_secret = "set-a-secret-and-register-it-with-hindsight"
@@ -354,6 +359,7 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.memory.bank, "devansh");
         assert_eq!(cfg.daemon.listen, "127.0.0.1:7777");
+        assert_eq!(cfg.daemon.worker_concurrency, 4);
         assert_eq!(cfg.agent.max_rounds, 6);
     }
 

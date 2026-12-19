@@ -10,7 +10,7 @@ members = [
 default-members = ["mimir"]
 
 [workspace.package]
-version = "0.167.6"
+version = "0.168.0"
 authors = ["BhavsarDevansh"]
 license = "GPL-3.0"
 description = "A persistent personal intelligence that learns from your life"
@@ -31,6 +31,7 @@ hex = "0.4"
 hmac = "0.12"
 humantime = "2.4"
 icalendar = "0.17"
+percent-encoding = "2.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "rustls-native-certs"] }
 roxmltree = "0.21"
 serde = { version = "1.0", features = ["derive"] }

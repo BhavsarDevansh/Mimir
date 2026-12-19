@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use mimir_agency::{Approval, CalendarEvent, DecisionRecord, Ledger, Rule, RuleSet, Trigger};
+use mimir_agency::{
+    Approval, CalendarDeletion, CalendarEvent, DecisionRecord, Ledger, Rule, RuleSet, Trigger,
+};
 use mimir_calendar::{CalDavAuth, CalDavClient, parse_icalendar};
 use mimir_core::config::{Config, example_config_toml};
 use mimir_core::harness::{
@@ -15,14 +17,14 @@ use mimir_core::harness::{
 };
 use mimir_core::llm::LlmClient;
 use mimir_core::tools::builtins::default_registry;
-use mimir_memory::conventions::{document_id, tag};
+use mimir_memory::conventions::{document_id, slug, tag};
 use mimir_memory::{
     HindsightAdmin, HindsightMemory, Memory, RecallQuery, ReflectQuery, RetainDoc, RetainItem,
 };
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::calendar_import::{events_from_ical, split_cancelled};
+use crate::calendar_import::events_from_ical;
 use crate::cli::{CalendarCommand, Cli, Commands, HooksCommand, MemoryCommand, RulesCommand};
 use crate::client::DaemonClient;
 
@@ -805,14 +807,14 @@ async fn cmd_calendar(config_arg: Option<&PathBuf>, command: CalendarCommand) ->
 
             // Page through truncated responses (RFC 6578 §6.5) until drained.
             let mut resources = Vec::new();
-            let mut deleted_total = 0usize;
+            let mut deleted_hrefs = std::collections::BTreeSet::new();
             for _ in 0..10 {
                 let result = caldav
                     .sync_collection(&url, token.as_deref())
                     .await
                     .context("running the CalDAV sync")?;
                 resources.extend(result.changed);
-                deleted_total += result.deleted.len();
+                deleted_hrefs.extend(result.deleted);
                 let truncated = result.truncated;
                 let advanced = result.new_sync_token.is_some() && result.new_sync_token != token;
                 token = result.new_sync_token;
@@ -835,17 +837,29 @@ async fn cmd_calendar(config_arg: Option<&PathBuf>, command: CalendarCommand) ->
                     }
                 }
             }
-            let (importable, cancelled) = split_cancelled(by_id.into_values().collect());
+            let events: Vec<CalendarEvent> = by_id.into_values().collect();
+            let cancelled = events.iter().filter(|e| e.is_cancelled()).count();
+            let account_slug = slug(&account);
+            let deletions: Vec<CalendarDeletion> = deleted_hrefs
+                .into_iter()
+                .map(|href| CalendarDeletion {
+                    account: account_slug.clone(),
+                    href,
+                })
+                .collect();
 
-            let stored = if importable.is_empty() {
-                0
+            let (stored, removed) = if events.is_empty() && deletions.is_empty() {
+                (0, 0)
             } else {
                 let client = client_from_config(&config)?;
                 let result = client
-                    .ingest_calendar(&importable)
+                    .ingest_calendar(&events, &deletions)
                     .await
                     .context("sending events to the daemon")?;
-                result["stored"].as_u64().unwrap_or(0) as usize
+                (
+                    result["stored"].as_u64().unwrap_or(0) as usize,
+                    result["deleted"].as_u64().unwrap_or(0) as usize,
+                )
             };
             if let Some(token) = &token {
                 ledger
@@ -855,22 +869,18 @@ async fn cmd_calendar(config_arg: Option<&PathBuf>, command: CalendarCommand) ->
             }
 
             println!(
-                "Synced {} changed resource(s): imported {} event(s) ({} cancelled skipped).",
+                "Synced {} changed resource(s): imported {} event(s), removed {} event(s) ({} cancelled).",
                 resources.len(),
                 stored,
+                removed,
                 cancelled
             );
-            for event in importable.iter().take(10) {
+            for event in events.iter().filter(|e| !e.is_cancelled()).take(10) {
                 println!(
                     "  {}  {:<9}  {}",
                     fmt_time(event.starts_at),
                     event.event_kind.as_str(),
                     event.title
-                );
-            }
-            if deleted_total > 0 {
-                println!(
-                    "Note: {deleted_total} server-side deletion(s) reported; deletion propagation is not wired yet."
                 );
             }
             Ok(())
@@ -916,27 +926,23 @@ async fn cmd_calendar(config_arg: Option<&PathBuf>, command: CalendarCommand) ->
             let ical = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
             let events = events_from_ical(&ical, &account);
-            let (importable, cancelled) = split_cancelled(events);
-            if importable.is_empty() {
-                println!(
-                    "No importable events in {} ({} cancelled skipped).",
-                    file.display(),
-                    cancelled
-                );
+            if events.is_empty() {
+                println!("No events found in {}.", file.display());
                 return Ok(());
             }
+            let cancelled = events.iter().filter(|e| e.is_cancelled()).count();
             let client = client_from_config(&config)?;
             let result = client
-                .ingest_calendar(&importable)
+                .ingest_calendar(&events, &[])
                 .await
                 .context("sending events to the daemon")?;
             let stored = result["stored"].as_u64().unwrap_or(0);
             println!(
-                "Imported {stored} event(s) from {} ({} cancelled skipped).",
+                "Imported {stored} event(s) from {} ({} cancelled).",
                 file.display(),
                 cancelled
             );
-            for event in &importable {
+            for event in events.iter().filter(|e| !e.is_cancelled()) {
                 println!(
                     "  {}  {:<9}  {}",
                     fmt_time(event.starts_at),

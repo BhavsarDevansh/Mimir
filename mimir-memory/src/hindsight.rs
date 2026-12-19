@@ -157,6 +157,20 @@ impl HindsightMemory {
     }
 }
 
+/// Characters left unescaped in a document-id path segment: unreserved
+/// characters plus `:` (legal in a path segment and present in every Mimir
+/// document id). `/`, `%`, `?`, `#`, whitespace and non-ASCII are escaped.
+const DOCUMENT_ID_ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b':');
+
+fn encode_document_id(document_id: &str) -> String {
+    percent_encoding::utf8_percent_encode(document_id, DOCUMENT_ID_ESCAPE).to_string()
+}
+
 fn truncate(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
     if s.chars().count() > max_chars {
@@ -432,6 +446,31 @@ impl Memory for HindsightMemory {
             last_refreshed_at: raw.last_refreshed_at,
         }))
     }
+
+    async fn delete_document(&self, document_id: &str) -> Result<(), MemoryError> {
+        if document_id.trim().is_empty() {
+            return Err(MemoryError::Invalid("document_id is empty".into()));
+        }
+        let url = self
+            .api
+            .bank_url(&format!("/documents/{}", encode_document_id(document_id)));
+        let resp = self
+            .api
+            .request(reqwest::Method::DELETE, &url)
+            .send()
+            .await
+            .map_err(|e| MemoryError::Http(e.to_string()))?;
+        let status = resp.status();
+        // A missing document means the desired state already holds.
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(MemoryError::Backend {
+            status: status.as_u16(),
+            body: truncate(&body, 400),
+        })
+    }
 }
 
 /// Convenience: a `Budget` parsed from a lowercase config string.
@@ -675,5 +714,54 @@ mod tests {
         let model = mem.mental_model("preferences").await.unwrap().unwrap();
         assert_eq!(model.name, "Preferences");
         assert_eq!(model.content.as_deref(), Some("Prefers short briefs."));
+    }
+
+    #[tokio::test]
+    async fn delete_document_calls_hindsight_and_escapes_the_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path(
+                "/v1/default/banks/devansh/documents/mimir:calendar:default:a%2Fb",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"deleted": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mem = adapter(&server);
+        mem.delete_document("mimir:calendar:default:a/b")
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method.as_str(), "DELETE");
+    }
+
+    #[tokio::test]
+    async fn delete_document_treats_404_as_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/default/banks/devansh/documents/mimir:test:gone"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mem = adapter(&server);
+        mem.delete_document("mimir:test:gone").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_document_maps_backend_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/default/banks/devansh/documents/mimir:test:1"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let mem = adapter(&server);
+        let err = mem.delete_document("mimir:test:1").await.unwrap_err();
+        assert!(
+            matches!(err, MemoryError::Backend { status: 500, .. }),
+            "{err:?}"
+        );
     }
 }

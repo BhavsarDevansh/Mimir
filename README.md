@@ -135,6 +135,7 @@ max_calls_per_tool = 3
 listen = "127.0.0.1:7777"
 calendar_lookahead_hours = 24
 scheduler_interval_secs = 20
+worker_concurrency = 4          # triggers processed at once
 notifications = "system"        # or "log" for headless machines
 # webhook_secret = "…"          # set and register the same secret with Hindsight
 

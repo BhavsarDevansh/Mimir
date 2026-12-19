@@ -27,4 +27,9 @@ pub trait Memory: Send + Sync {
     /// Read a precomputed mental model by id. Returns `Ok(None)` when the
     /// model does not exist.
     async fn mental_model(&self, id: &str) -> Result<Option<MentalModel>, MemoryError>;
+
+    /// Delete a document and everything derived from it.
+    ///
+    /// Idempotent: deleting a document that does not exist (anymore) succeeds.
+    async fn delete_document(&self, document_id: &str) -> Result<(), MemoryError>;
 }

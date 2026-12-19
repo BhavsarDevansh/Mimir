@@ -7,7 +7,8 @@
 //! records why it did nothing. Every decision is persisted with its evidence
 //! ids; approval/rejection is retained back into memory as feedback.
 
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
 use mimir_memory::{Budget, Evidence, Memory, MentalModel, RecallQuery};
@@ -93,6 +94,12 @@ pub struct AgencyEngine {
     agent: Arc<dyn AgentRunner>,
     notifier: Arc<dyn Notifier>,
     clock: Arc<dyn Clock>,
+    /// One async lock per rule name: triggers that match the same rule are
+    /// evaluated one at a time, so cooldown reads and firing stay consistent
+    /// even when several triggers are processed concurrently.
+    rule_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Approval ids currently being approved or rejected by this process.
+    approvals_in_flight: Mutex<HashSet<String>>,
 }
 
 impl AgencyEngine {
@@ -112,6 +119,8 @@ impl AgencyEngine {
             agent,
             notifier,
             clock,
+            rule_locks: Mutex::new(HashMap::new()),
+            approvals_in_flight: Mutex::new(HashSet::new()),
         }
     }
 
@@ -147,11 +156,21 @@ impl AgencyEngine {
         self.ledger.insert_trigger(trigger, self.clock.now()).await
     }
 
+    fn rule_lock(&self, rule_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.rule_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            locks
+                .entry(rule_name.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     /// Process a trigger through every matching rule.
     ///
     /// Records a decision per matching rule and marks the trigger processed.
     /// Individual rule failures become `failed` decisions rather than aborting
-    /// the other rules.
+    /// the other rules. Evaluations of the same rule are serialized so the
+    /// cooldown check and firing stay consistent across concurrent triggers.
     pub async fn process_trigger(
         &self,
         trigger: &Trigger,
@@ -161,6 +180,8 @@ impl AgencyEngine {
             self.with_rules(|rules| rules.matching(trigger, now).into_iter().cloned().collect());
         let mut records = Vec::with_capacity(matching.len());
         for rule in &matching {
+            let lock = self.rule_lock(&rule.name);
+            let _guard = lock.lock().await;
             let record = self.evaluate_rule(rule, trigger, now).await?;
             self.ledger.record_decision(&record).await?;
             info!(
@@ -398,9 +419,28 @@ impl AgencyEngine {
         self.ledger.pending_approvals().await
     }
 
+    /// Claim an approval for a decision, so a concurrent approve/reject cannot
+    /// act on the same pending suggestion twice.
+    fn claim_approval(&self, approval_id: &str) -> Result<ApprovalClaim<'_>, AgencyError> {
+        let mut in_flight = self
+            .approvals_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !in_flight.insert(approval_id.to_string()) {
+            return Err(AgencyError::InvalidState(format!(
+                "approval `{approval_id}` is already being decided"
+            )));
+        }
+        Ok(ApprovalClaim {
+            engine: self,
+            id: approval_id.to_string(),
+        })
+    }
+
     /// Approve a pending suggestion: deliver it, record the decision, and
     /// retain the acceptance as feedback.
     pub async fn approve(&self, approval_id: &str) -> Result<Approval, AgencyError> {
+        let _claim = self.claim_approval(approval_id)?;
         let Some(mut approval) = self.ledger.approval(approval_id).await? else {
             return Err(AgencyError::NotFound(format!("approval `{approval_id}`")));
         };
@@ -415,14 +455,31 @@ impl AgencyEngine {
             DeliverAction::Notify { title, body } => self.notifier.notify(title, body).await,
         };
         if let Err(e) = deliver_result {
-            self.ledger
-                .set_approval_status(approval_id, ApprovalStatus::Failed, Some(now))
-                .await?;
+            let _ = self
+                .ledger
+                .transition_approval(
+                    approval_id,
+                    ApprovalStatus::Pending,
+                    ApprovalStatus::Failed,
+                    Some(now),
+                )
+                .await;
             return Err(e);
         }
-        self.ledger
-            .set_approval_status(approval_id, ApprovalStatus::Executed, Some(now))
-            .await?;
+        if !self
+            .ledger
+            .transition_approval(
+                approval_id,
+                ApprovalStatus::Pending,
+                ApprovalStatus::Executed,
+                Some(now),
+            )
+            .await?
+        {
+            return Err(AgencyError::InvalidState(format!(
+                "approval `{approval_id}` was decided while being approved"
+            )));
+        }
         let doc = approval_feedback_doc(&approval, true, now);
         if let Err(e) = self.memory.retain(doc).await {
             warn!(error = %e, "failed to retain approval feedback");
@@ -434,6 +491,7 @@ impl AgencyEngine {
 
     /// Reject a pending suggestion and retain the rejection as feedback.
     pub async fn reject(&self, approval_id: &str) -> Result<Approval, AgencyError> {
+        let _claim = self.claim_approval(approval_id)?;
         let Some(mut approval) = self.ledger.approval(approval_id).await? else {
             return Err(AgencyError::NotFound(format!("approval `{approval_id}`")));
         };
@@ -444,9 +502,20 @@ impl AgencyEngine {
             )));
         }
         let now = self.clock.now();
-        self.ledger
-            .set_approval_status(approval_id, ApprovalStatus::Rejected, Some(now))
-            .await?;
+        if !self
+            .ledger
+            .transition_approval(
+                approval_id,
+                ApprovalStatus::Pending,
+                ApprovalStatus::Rejected,
+                Some(now),
+            )
+            .await?
+        {
+            return Err(AgencyError::InvalidState(format!(
+                "approval `{approval_id}` was decided while being rejected"
+            )));
+        }
         let doc = approval_feedback_doc(&approval, false, now);
         if let Err(e) = self.memory.retain(doc).await {
             warn!(error = %e, "failed to retain rejection feedback");
@@ -454,6 +523,23 @@ impl AgencyEngine {
         approval.status = ApprovalStatus::Rejected;
         approval.decided_at = Some(now);
         Ok(approval)
+    }
+}
+
+/// RAII claim on an approval id; released when the decision finishes (or
+/// fails) so a later attempt can retry.
+struct ApprovalClaim<'a> {
+    engine: &'a AgencyEngine,
+    id: String,
+}
+
+impl Drop for ApprovalClaim<'_> {
+    fn drop(&mut self) {
+        self.engine
+            .approvals_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -733,6 +819,61 @@ body = "Starts {{time}} from {{location}}."
         assert!(tags.contains(&"outcome:accepted".to_string()));
         assert!(tags.contains(&"rule:flight-prep".to_string()));
         assert!(content[0].contains("approved"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_triggers_for_one_rule_fire_only_once() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Bring a raincoat.")).await;
+        let first = flight_trigger(5);
+        let second = flight_trigger(6);
+        let (a, b) = tokio::join!(
+            fx.engine.process_trigger(&first),
+            fx.engine.process_trigger(&second)
+        );
+        let mut outcomes: Vec<String> = a
+            .unwrap()
+            .into_iter()
+            .chain(b.unwrap())
+            .map(|record| record.outcome)
+            .collect();
+        outcomes.sort();
+        assert_eq!(outcomes, vec!["skipped_cooldown", "suggested"]);
+        assert_eq!(fx.engine.pending_approvals().await.unwrap().len(), 1);
+        assert_eq!(fx.agent.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_decisions_on_one_approval_deliver_once() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Bring a raincoat.")).await;
+        let trigger = flight_trigger(5);
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        fx.engine.process_trigger(&trigger).await.unwrap();
+        let approval = fx.engine.pending_approvals().await.unwrap().remove(0);
+
+        let (first, second) = tokio::join!(
+            fx.engine.approve(&approval.id),
+            fx.engine.approve(&approval.id)
+        );
+        let results = [first, second];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(
+            results
+                .iter()
+                .filter_map(|r| r.as_ref().err())
+                .all(|e| matches!(e, AgencyError::InvalidState(_))),
+            "{results:?}"
+        );
+        assert_eq!(fx.notifier.sent().len(), 1);
+        assert_eq!(
+            fx.engine
+                .ledger()
+                .approval(&approval.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ApprovalStatus::Executed
+        );
     }
 
     #[tokio::test]

@@ -135,6 +135,7 @@ const SCHEMA: &[&str] = &[
         account TEXT NOT NULL,
         source TEXT NOT NULL,
         key TEXT NOT NULL,
+        href TEXT,
         uid TEXT,
         title TEXT NOT NULL,
         starts_at TEXT NOT NULL,
@@ -206,7 +207,39 @@ impl Ledger {
         for statement in SCHEMA {
             sqlx::raw_sql(*statement).execute(&pool).await?;
         }
+        Self::migrate(&pool).await?;
         Ok(Self { pool })
+    }
+
+    /// Add columns introduced after a ledger was first created.
+    async fn migrate(pool: &SqlitePool) -> Result<(), AgencyError> {
+        let columns = sqlx::query("PRAGMA table_info(events)")
+            .fetch_all(pool)
+            .await?;
+        let has_href = columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "href")
+        });
+        if !has_href {
+            // Another process (daemon vs CLI) may migrate concurrently; if the
+            // column appeared meanwhile, the re-check below accepts it.
+            let altered = sqlx::raw_sql("ALTER TABLE events ADD COLUMN href TEXT")
+                .execute(pool)
+                .await;
+            if altered.is_err() {
+                let columns = sqlx::query("PRAGMA table_info(events)")
+                    .fetch_all(pool)
+                    .await?;
+                let now_has_href = columns.iter().any(|row| {
+                    row.try_get::<String, _>("name")
+                        .is_ok_and(|name| name == "href")
+                });
+                if !now_has_href {
+                    altered?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Open (creating if missing) the ledger at `path`.
@@ -219,7 +252,10 @@ impl Ledger {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal);
+            .journal_mode(SqliteJournalMode::Wal)
+            // Concurrent trigger workers share the pool; wait for the write
+            // lock instead of failing with SQLITE_BUSY.
+            .busy_timeout(std::time::Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(options)
@@ -253,24 +289,30 @@ impl Ledger {
             .map_err(|e| AgencyError::Ledger(e.to_string()))?;
         sqlx::query(
             "INSERT INTO events (
-                id, account, source, key, uid, title, starts_at, ends_at, location,
+                id, account, source, key, href, uid, title, starts_at, ends_at, location,
                 description, status, recurrence_rule, attendees_json, organizer,
                 event_kind, document_id, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                 account=excluded.account, source=excluded.source, key=excluded.key,
-                uid=excluded.uid, title=excluded.title, starts_at=excluded.starts_at,
+                href=excluded.href, uid=excluded.uid, title=excluded.title,
+                starts_at=excluded.starts_at,
                 ends_at=excluded.ends_at, location=excluded.location,
                 description=excluded.description, status=excluded.status,
                 recurrence_rule=excluded.recurrence_rule,
                 attendees_json=excluded.attendees_json, organizer=excluded.organizer,
                 event_kind=excluded.event_kind, document_id=excluded.document_id,
-                updated_at=excluded.updated_at, triggered_at=NULL",
+                updated_at=excluded.updated_at,
+                triggered_at=CASE
+                    WHEN events.starts_at = excluded.starts_at THEN events.triggered_at
+                    ELSE NULL
+                END",
         )
         .bind(&event.id)
         .bind(&event.account)
         .bind(&event.source)
         .bind(&event.key)
+        .bind(&event.href)
         .bind(&event.uid)
         .bind(&event.title)
         .bind(fmt_ts(event.starts_at))
@@ -300,6 +342,7 @@ impl Ledger {
             account: row.try_get("account")?,
             source: row.try_get("source")?,
             key: row.try_get("key")?,
+            href: row.try_get("href")?,
             uid: row.try_get("uid")?,
             title: row.try_get("title")?,
             starts_at: parse_ts(&row.try_get::<String, _>("starts_at")?)?,
@@ -321,6 +364,38 @@ impl Ledger {
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(Self::row_to_event).collect()
+    }
+
+    /// One stored event by its stable id.
+    pub async fn event_by_id(&self, id: &str) -> Result<Option<CalendarEvent>, AgencyError> {
+        let row = sqlx::query("SELECT * FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(Self::row_to_event).transpose()
+    }
+
+    /// One stored event by its CalDAV resource href within an account.
+    pub async fn event_by_href(
+        &self,
+        account: &str,
+        href: &str,
+    ) -> Result<Option<CalendarEvent>, AgencyError> {
+        let row = sqlx::query("SELECT * FROM events WHERE account = ? AND href = ?")
+            .bind(account)
+            .bind(href)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(Self::row_to_event).transpose()
+    }
+
+    /// Delete a stored event. Returns `true` when a row was removed.
+    pub async fn delete_event(&self, id: &str) -> Result<bool, AgencyError> {
+        let result = sqlx::query("DELETE FROM events WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// Upcoming, not-yet-triggered, non-cancelled events within the window.
@@ -601,6 +676,29 @@ impl Ledger {
         Ok(())
     }
 
+    /// Atomically move an approval from one status to another.
+    ///
+    /// Returns `true` only when the approval was still in `from`; a `false`
+    /// means a concurrent decision already moved it.
+    pub async fn transition_approval(
+        &self,
+        id: &str,
+        from: ApprovalStatus,
+        to: ApprovalStatus,
+        decided_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, AgencyError> {
+        let result = sqlx::query(
+            "UPDATE approvals SET status = ?, decided_at = ? WHERE id = ? AND status = ?",
+        )
+        .bind(to.as_str())
+        .bind(decided_at.map(fmt_ts))
+        .bind(id)
+        .bind(from.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     // -----------------------------------------------------------------------
     // Rule state
     // -----------------------------------------------------------------------
@@ -779,7 +877,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_upsert_replaces_and_clears_triggered_flag() {
+    async fn event_upsert_preserves_triggered_flag_until_start_changes() {
         let ledger = Ledger::open_in_memory().await.unwrap();
         let now = at("2026-12-19T12:00:00Z");
         let event = sample_event("uid-1", "2026-12-20T09:00:00Z");
@@ -792,15 +890,111 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // Re-importing the unchanged event keeps it triggered.
         ledger.upsert_event(&event, now).await.unwrap();
-        assert_eq!(
+        assert!(
             ledger
                 .due_event_triggers(now, at("2026-12-21T00:00:00Z"))
                 .await
                 .unwrap()
-                .len(),
-            1
+                .is_empty()
         );
+        // Rescheduling clears the flag so the new time triggers again.
+        let moved = sample_event("uid-1", "2026-12-20T11:00:00Z");
+        ledger.upsert_event(&moved, now).await.unwrap();
+        let due = ledger
+            .due_event_triggers(now, at("2026-12-21T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].starts_at, at("2026-12-20T11:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn event_href_round_trips_and_event_can_be_deleted() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-19T12:00:00Z");
+        let v = RawVEvent {
+            uid: Some("uid-1".into()),
+            summary: Some("Flight NZ123".into()),
+            starts_at: Some(at("2026-12-20T09:00:00Z")),
+            ends_at: None,
+            location: None,
+            description: None,
+            status: None,
+            recurrence_rule: None,
+            attendees: vec![],
+            organizer: None,
+        };
+        let event = CalendarEvent::from_vevent(&v, "default", Some("/cal/e1.ics")).unwrap();
+        assert_eq!(event.href.as_deref(), Some("/cal/e1.ics"));
+        ledger.upsert_event(&event, now).await.unwrap();
+
+        let found = ledger
+            .event_by_href("default", "/cal/e1.ics")
+            .await
+            .unwrap()
+            .expect("event by href");
+        assert_eq!(found.id, event.id);
+        assert!(ledger.event_by_id(&event.id).await.unwrap().is_some());
+        assert!(
+            ledger
+                .event_by_href("other", "/cal/e1.ics")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(ledger.delete_event(&event.id).await.unwrap());
+        assert!(!ledger.delete_event(&event.id).await.unwrap());
+        assert!(ledger.event_by_id(&event.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn open_migrates_a_ledger_without_the_href_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE events (
+                id TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                source TEXT NOT NULL,
+                key TEXT NOT NULL,
+                uid TEXT,
+                title TEXT NOT NULL,
+                starts_at TEXT NOT NULL,
+                ends_at TEXT,
+                location TEXT,
+                description TEXT,
+                status TEXT,
+                recurrence_rule TEXT,
+                attendees_json TEXT NOT NULL DEFAULT '[]',
+                organizer TEXT,
+                event_kind TEXT NOT NULL,
+                document_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                triggered_at TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let ledger = Ledger::open(&path).await.unwrap();
+        ledger
+            .upsert_event(
+                &sample_event("uid-1", "2026-12-20T09:00:00Z"),
+                at("2026-12-19T12:00:00Z"),
+            )
+            .await
+            .unwrap();
+        let events = ledger.events().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].href, None);
     }
 
     #[tokio::test]
@@ -910,6 +1104,53 @@ mod tests {
             .await
             .unwrap();
         assert!(ledger.pending_approvals().await.unwrap().is_empty());
+        let stored = ledger.approval("a1").await.unwrap().unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Executed);
+        assert_eq!(stored.decided_at, Some(at("2026-12-19T13:00:00Z")));
+    }
+
+    #[tokio::test]
+    async fn transition_approval_only_moves_from_the_expected_status() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let approval = Approval {
+            id: "a1".into(),
+            decision_id: "d1".into(),
+            rule_name: "flight.prep".into(),
+            trigger_id: "t1".into(),
+            title: "Upcoming flight".into(),
+            body: "Brief".into(),
+            status: ApprovalStatus::Pending,
+            deliver: DeliverAction::Notify {
+                title: "Upcoming flight".into(),
+                body: "Brief".into(),
+            },
+            evidence: vec![],
+            created_at: at("2026-12-19T12:00:00Z"),
+            decided_at: None,
+        };
+        ledger.create_approval(&approval).await.unwrap();
+        assert!(
+            ledger
+                .transition_approval(
+                    "a1",
+                    ApprovalStatus::Pending,
+                    ApprovalStatus::Executed,
+                    Some(at("2026-12-19T13:00:00Z"))
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !ledger
+                .transition_approval(
+                    "a1",
+                    ApprovalStatus::Pending,
+                    ApprovalStatus::Rejected,
+                    Some(at("2026-12-19T14:00:00Z"))
+                )
+                .await
+                .unwrap()
+        );
         let stored = ledger.approval("a1").await.unwrap().unwrap();
         assert_eq!(stored.status, ApprovalStatus::Executed);
         assert_eq!(stored.decided_at, Some(at("2026-12-19T13:00:00Z")));

@@ -6,7 +6,7 @@ Mimir is a small assistant that lives on your machine. It remembers through Hind
 
 **Remembering** is Hindsight's job. Mimir uses one personal memory bank (the same bank your other local agents can write to). Mimir adds two things to the bank carefully:
 
-- Every document it writes has a stable id, so re-importing your calendar doesn't create duplicates.
+- Every document it writes has a stable id, so re-importing your calendar doesn't create duplicates. Cancelled or server-deleted calendar events remove both their stored record and their memory document, and a rescheduled event triggers again at its new time.
 - Facts are plain prose about your life; internal details (ids, rule names) never go into the fact text, so the bank stays clean.
 
 **Acting** is Mimir's job. Three things wake it up:

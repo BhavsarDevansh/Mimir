@@ -5,21 +5,14 @@ use mimir_calendar::parse_ical_to_vevents;
 
 /// Parse an `.ics` payload into typed calendar events for `account`.
 ///
-/// Events without a start time are skipped; the caller decides what to do
-/// with cancelled events (the importer drops them).
+/// Events without a start time are skipped. Cancelled events are kept (marked
+/// by [`CalendarEvent::is_cancelled`]) so ingestion can tombstone a stored
+/// event that was later cancelled.
 pub fn events_from_ical(ical: &str, account: &str) -> Vec<CalendarEvent> {
     parse_ical_to_vevents(ical)
         .iter()
         .filter_map(|vevent| CalendarEvent::from_vevent(vevent, account, None))
         .collect()
-}
-
-/// Split events into importable (non-cancelled) and cancelled counts.
-pub fn split_cancelled(events: Vec<CalendarEvent>) -> (Vec<CalendarEvent>, usize) {
-    let total = events.len();
-    let importable: Vec<CalendarEvent> = events.into_iter().filter(|e| !e.is_cancelled()).collect();
-    let cancelled = total - importable.len();
-    (importable, cancelled)
 }
 
 #[cfg(test)]
@@ -61,11 +54,13 @@ END:VCALENDAR\r\n";
     }
 
     #[test]
-    fn cancelled_events_are_split_out() {
+    fn cancelled_events_keep_their_status() {
         let events = events_from_ical(ICS, "personal");
-        let (importable, cancelled) = split_cancelled(events);
-        assert_eq!(importable.len(), 1);
-        assert_eq!(cancelled, 1);
-        assert_eq!(importable[0].title, "Flight NZ123 to Wellington");
+        let cancelled: Vec<&CalendarEvent> = events.iter().filter(|e| e.is_cancelled()).collect();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].title, "Dentist");
+        let active: Vec<&CalendarEvent> = events.iter().filter(|e| !e.is_cancelled()).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].title, "Flight NZ123 to Wellington");
     }
 }

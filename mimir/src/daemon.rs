@@ -80,13 +80,29 @@ pub async fn run_daemon(config: Config) -> anyhow::Result<()> {
         Err(e) => warn!(error = %e, "failed to load pending triggers"),
     }
 
+    let worker_concurrency = config.daemon.worker_concurrency.max(1);
     let engine_for_worker = Arc::clone(&engine);
     let worker_handle = tokio::spawn(async move {
+        let permits = Arc::new(tokio::sync::Semaphore::new(worker_concurrency));
+        let mut tasks = tokio::task::JoinSet::new();
         while let Some(trigger) = trigger_rx.recv().await {
-            if let Err(e) = engine_for_worker.process_trigger(&trigger).await {
-                warn!(error = %e, trigger_id = %trigger.id, "trigger processing failed");
+            let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+                break;
+            };
+            let engine = Arc::clone(&engine_for_worker);
+            tasks.spawn(async move {
+                let _permit = permit;
+                if let Err(e) = engine.process_trigger(&trigger).await {
+                    warn!(error = %e, trigger_id = %trigger.id, "trigger processing failed");
+                }
+            });
+            while let Some(joined) = tasks.try_join_next() {
+                if let Err(e) = joined {
+                    warn!(error = %e, "trigger worker task failed");
+                }
             }
         }
+        tasks.abort_all();
     });
 
     let scheduler_handle = tokio::spawn(run_scheduler(

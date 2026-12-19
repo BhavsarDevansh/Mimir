@@ -243,6 +243,14 @@ impl Memory for FakeMemory {
             .get(id)
             .cloned())
     }
+
+    async fn delete_document(&self, document_id: &str) -> Result<(), MemoryError> {
+        self.docs
+            .lock()
+            .expect("fake memory lock poisoned")
+            .remove(document_id);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +364,19 @@ mod tests {
         });
         let model = mem.mental_model("preferences").await.unwrap().unwrap();
         assert_eq!(model.content.as_deref(), Some("Prefers morning reminders."));
+    }
+
+    #[tokio::test]
+    async fn delete_document_removes_it_and_is_idempotent() {
+        let mem = FakeMemory::new();
+        mem.retain(RetainDoc::new("mimir:test:1").text("remember me"))
+            .await
+            .unwrap();
+        assert_eq!(mem.document_count(), 1);
+        mem.delete_document("mimir:test:1").await.unwrap();
+        assert_eq!(mem.document_count(), 0);
+        assert!(mem.document("mimir:test:1").is_none());
+        mem.delete_document("mimir:test:1").await.unwrap();
     }
 
     #[test]

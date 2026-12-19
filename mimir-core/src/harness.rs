@@ -17,11 +17,11 @@ use crate::tools::builtins::{
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are Mimir, a local personal assistant that acts on behalf of its user.
 You have tools to consult the user's long-term memory (memory_recall, and memory_reflect when enabled) and to store what you learn (memory_remember), plus a clock and weather.
-Use memory_recall when the task depends on what you know about the user, their preferences, or their history; it is the fast path. Memory recall takes several seconds per call, so usually one focused query is enough — try at most two or three, then answer with what you have. memory_reflect is slower synthesis, so only use it when recall alone is not enough. Do not invent facts about the user.
+Use memory_recall when the task depends on what you know about the user, their preferences, or their history; it is the fast path. Memory recall takes a couple of seconds per call, so usually one focused query is enough — try at most two or three, then answer with what you have. memory_reflect is slower synthesis, so only use it when recall alone is not enough. Do not invent facts about the user.
 When you have enough information, answer directly and concisely in plain prose. Never mention tool names, ids, or internal bookkeeping in the final answer.";
 
 /// Maximum characters of a single tool output fed back to the model.
-const MAX_TOOL_OUTPUT_CHARS: usize = 6000;
+const MAX_TOOL_OUTPUT_CHARS: usize = 12000;
 
 /// Errors returned by the harness.
 #[derive(Debug, Error)]

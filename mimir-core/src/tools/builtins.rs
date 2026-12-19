@@ -152,7 +152,7 @@ impl Tool for MemoryRecallTool {
     }
 
     fn description(&self) -> &str {
-        "Search long-term memory for facts relevant to a query. Returns text snippets with their document ids. Optionally filter by tags (e.g. ['dom:travel']). Uses the fast low-budget retrieval by default; set budget to 'mid' or 'high' only if the low-budget results are insufficient."
+        "Search long-term memory for facts relevant to a query. Returns text snippets with their document ids. Optionally filter by tags (e.g. ['dom:travel'])."
     }
 
     fn parameters(&self) -> Value {
@@ -165,12 +165,7 @@ impl Tool for MemoryRecallTool {
                     "items": { "type": "string" },
                     "description": "Optional tag filter; results matching any tag are returned."
                 },
-                "max_tokens": { "type": "integer", "description": "Result budget (default 1200)." },
-                "budget": {
-                    "type": "string",
-                    "enum": ["low", "mid", "high"],
-                    "description": "Retrieval thoroughness. Defaults to 'low' (fastest)."
-                }
+                "max_tokens": { "type": "integer", "description": "Result budget (default 1200)." }
             },
             "required": ["query"],
             "additionalProperties": false
@@ -187,12 +182,12 @@ impl Tool for MemoryRecallTool {
             .get("max_tokens")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
-        let budget = optional_str(&args, "budget")
-            .and_then(|raw| mimir_memory::hindsight::parse_budget(&raw))
-            .unwrap_or(Budget::Low);
+        // Fast retrieval: the tool always uses the low budget. Hindsight's
+        // reranker dominates latency, and letting the model ask for higher
+        // budgets just made turns slower without better answers.
         let mut recall = RecallQuery::new(query.clone())
             .with_tags(tags)
-            .with_budget(budget);
+            .with_budget(Budget::Low);
         if let Some(max) = max_tokens {
             recall = recall.with_max_tokens(max);
         }
@@ -204,20 +199,31 @@ impl Tool for MemoryRecallTool {
         if results.is_empty() {
             return Ok("No matching memories.".to_string());
         }
-        let mut out = format!("{} memories for \"{query}\":\n", results.len());
-        for (index, ev) in results.iter().enumerate() {
+        // Keep the list compact so more ranked facts survive the harness's
+        // tool-output cap: shorter snippets, at most 25 results.
+        const MAX_RESULTS: usize = 25;
+        const MAX_SNIPPET_CHARS: usize = 280;
+        let shown = results.len().min(MAX_RESULTS);
+        let mut out = format!(
+            "{} memories for \"{query}\"{}:\n",
+            results.len(),
+            if results.len() > shown {
+                format!(" (showing top {shown})")
+            } else {
+                String::new()
+            }
+        );
+        for (index, ev) in results.iter().take(MAX_RESULTS).enumerate() {
             let kind = ev.fact_type.as_deref().unwrap_or("memory");
             let doc = ev.document_id.as_deref().unwrap_or("-");
-            let tags = if ev.tags.is_empty() {
-                String::new()
+            let snippet: String = if ev.text.chars().count() > MAX_SNIPPET_CHARS {
+                let mut s: String = ev.text.chars().take(MAX_SNIPPET_CHARS).collect();
+                s.push('…');
+                s
             } else {
-                format!(" tags={}", ev.tags.join(","))
+                ev.text.clone()
             };
-            out.push_str(&format!(
-                "{}. [{kind}] {} (document: {doc}{tags})\n",
-                index + 1,
-                ev.text
-            ));
+            out.push_str(&format!("{}. [{kind}] {snippet} (doc: {doc})\n", index + 1));
         }
         Ok(out)
     }
@@ -400,7 +406,7 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("aisle seats"));
-        assert!(out.contains("document: mimir:test:1"));
+        assert!(out.contains("(doc: mimir:test:1)"));
         let empty = tool.call(json!({"query": "zebra"})).await.unwrap();
         assert_eq!(empty, "No matching memories.");
     }

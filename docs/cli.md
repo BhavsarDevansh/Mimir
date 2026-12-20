@@ -63,6 +63,18 @@ Mimir's own scheduler items, stored in the ledger (no daemon needed to manage th
 
 When a reminder is due the scheduler emits a `reminder.due` trigger and marks the reminder fired; a rule with `kind = "reminder_due"` decides what happens (the `reminder_due.toml` example notifies automatically). Reminders are only emitted while an enabled `reminder_due` rule exists. Closed reminders older than the retention window (180 days) are pruned with the rest of the ledger history.
 
+## Email (Apple Mail local store)
+
+The email sense reads Apple Mail's local store directly (`[email] mail_root`, default unset; set `mail_root = "~/Library/Mail"`). On macOS the terminal or daemon process needs Full Disk Access. Inbox mail is indexed into the ledger as bounded metadata + snippet; full bodies stay in Mail and are searched on demand.
+
+| Command | Description |
+|---|---|
+| `mimir email sync [--root <path>] [--json]` | Scan inbox mailboxes and index new or changed `.emlx` files (`{files, skipped_unchanged, parsed, new, updated, errors}`). Unchanged files are skipped by path + mtime; no daemon needed. |
+| `mimir email list [--limit N] [--json]` | List recently indexed inbox mail from the ledger (received time, account/folder, sender, subject, id). |
+| `mimir email search [query] [--from text] [--subject text] [--since RFC3339] [--until RFC3339] [--limit N] [--json]` | Search received mail in the local store on demand (skips Drafts, Sent, Outbox, Deleted/Bin, Spam/Junk, Sync Issues, Notes, Tasks, RSS). Returns newest matches with snippets centred on the match. |
+
+The daemon scans the store every `[email] sync_interval_secs` (default 300; 0 disables automatic scans) and emits one `email_received` trigger per new inbox email received within `[email] trigger_window_hours` (default 72); older mail on a first sync is marked notified silently. `mimir doctor` checks that `mail_root` is readable and reports how many emails are indexed.
+
 ## Hooks and diagnostics
 
 | Command | Description |

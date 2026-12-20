@@ -9,7 +9,7 @@ Named after the Norse god Mimir, the keeper of wisdom whose severed head preserv
 Mimir is being rebuilt around a simple division of labour:
 
 - **Hindsight is memory.** One personal memory bank holds everything Mimir and the other local agents know about the user: facts, observations, mental models, and documents. Mimir reads it, writes and updates facts as it runs, proposes forgetting stale documents for your approval in the inbox, and never re-implements a knowledge store.
-- **Mimir is agency.** It ingests structured signals (calendar today, scheduled timer rules, its own internal reminders), subscribes to memory changes, decides whether something deserves attention with deterministic rules and scoring, and acts: a desktop notification, an email draft, a Home Assistant call, a calendar event, a queued suggestion for approval, or a bounded agent run that gathers evidence and writes a brief.
+- **Mimir is agency.** It ingests structured signals (calendar, Apple Mail inbox email, scheduled timer rules, its own internal reminders), subscribes to memory changes, decides whether something deserves attention with deterministic rules and scoring, and acts: a desktop notification, an email draft, a Home Assistant call, a calendar event, a queued suggestion for approval, or a bounded agent run that gathers evidence and writes a brief.
 
 The loop:
 
@@ -40,7 +40,6 @@ The reactive side — `mimir run "…"` and `mimir chat` — runs the same bound
 
 The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The full direction lives in `docs/roadmap.md`; current next steps:
 
-- **Email sense** — IMAP ingestion, an `email_received` trigger, and a typed `email_search` tool for deep dives (e.g. checking whether a visa was obtained).
 - **Structured LLM proposals** — validated typed proposals (e.g. reminders) routed through policy.
 
 ## Workspace
@@ -48,10 +47,11 @@ The goal is a local daemon and CLI that remembers and acts — Hindsight owns me
 | Crate | Role |
 |---|---|
 | `mimir` | The binary: CLI and daemon (HTTP API on loopback, webhook receiver, scheduler, worker). |
-| `mimir-core` | Config, OpenAI-compatible LLM client, bounded agent harness, tool registry (`memory_recall`, `memory_reflect`, `memory_remember`, `get_current_time`, `get_weather`); the binary adds ledger-backed `calendar_search`, `create_reminder`, and the `memory_forget` proposal tool. |
+| `mimir-core` | Config, OpenAI-compatible LLM client, bounded agent harness, tool registry (`memory_recall`, `memory_reflect`, `memory_remember`, `get_current_time`, `get_weather`); the binary adds ledger-backed `calendar_search`, `create_reminder`, `email_search`, and the `memory_forget` proposal tool. |
 | `mimir-memory` | The `Memory` trait, the Hindsight REST adapter, an in-memory fake, and the document-id / tag conventions. |
 | `mimir-agency` | Triggers, TOML rules, scoring, policy, the SQLite operational ledger, the action/agent/notifier boundaries, the engine, scheduler and webhook verification. |
 | `mimir-calendar` | iCalendar `VEVENT` parsing and a small CalDAV transport client. |
+| `mimir-mail` | Deterministic Apple Mail `.emlx` and RFC 822 email parsing (MIME, encoded words, bounded HTML-to-text). |
 
 ## Quick start
 
@@ -109,6 +109,8 @@ mimir reminders add "Check travel insurance" --in 3d
 mimir reminders
 ```
 
+With `[email] mail_root = "~/Library/Mail"` set (and Full Disk Access granted on macOS), Mimir reads Apple Mail's local store: `mimir email sync` indexes inbox mail, `email_received` rules fire for new mail, and `mimir email search "visa"` (or the agent's `email_search` tool) searches received mail on demand.
+
 The same memory and tools are available on demand from the harness:
 
 ```bash
@@ -152,6 +154,11 @@ scheduler_interval_secs = 20
 worker_concurrency = 4          # triggers processed at once
 notifications = "system"        # or "log" for headless machines
 # webhook_secret = "…"          # set and register the same secret with Hindsight
+
+[email]
+# mail_root = "~/Library/Mail"    # Apple Mail local store (macOS; needs Full Disk Access)
+# sync_interval_secs = 300        # daemon scan cadence (0 = manual `mimir email sync`)
+# trigger_window_hours = 72       # only mail received within this window fires email_received
 
 [actions]
 # drafts_dir = "…"                # email drafts (default: <data_dir>/drafts)

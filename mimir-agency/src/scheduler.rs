@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Utc};
 
+use crate::email::EmailRecord;
 use crate::error::AgencyError;
 use crate::event::CalendarEvent;
 use crate::ledger::Ledger;
@@ -12,11 +13,13 @@ use crate::reminder::Reminder;
 use crate::rule::{Rule, RuleTriggerKind};
 use crate::schedule::Schedule;
 use crate::trigger::{
-    EventUpcoming, ReminderDue, TimerFired, Trigger, TriggerKind, TriggerPayload,
+    EmailReceived, EventUpcoming, ReminderDue, TimerFired, Trigger, TriggerKind, TriggerPayload,
 };
 
 /// Maximum reminders emitted in one scheduler tick.
 pub const MAX_REMINDERS_PER_TICK: u32 = 50;
+/// Maximum emails examined in one scheduler tick.
+pub const MAX_EMAILS_PER_TICK: u32 = 100;
 
 /// Build the `event.upcoming` trigger for a calendar event.
 ///
@@ -166,6 +169,74 @@ pub async fn due_reminder_triggers(
         .iter()
         .map(|reminder| reminder_due_trigger(reminder, now))
         .collect())
+}
+
+/// Build the `email_received` trigger for a new inbox email.
+///
+/// Dedupe key `email.received:<email id>` — one trigger per message.
+pub fn email_received_trigger(email: &EmailRecord, now: DateTime<Utc>) -> Trigger {
+    Trigger::new(
+        TriggerKind::Connector,
+        format!("email.received:{}", email.id),
+        now,
+        vec!["src:email".into(), "kind:email".into()],
+        TriggerPayload::EmailReceived(EmailReceived {
+            email_id: email.id.clone(),
+            account: email.account.clone(),
+            folder: email.folder.clone(),
+            subject: email.subject.clone(),
+            from_email: email.from_email.clone(),
+            from_name: email.from_name.clone(),
+            received_at: email.received_at,
+            snippet: email.snippet.clone(),
+        }),
+    )
+}
+
+/// Emails waiting for the scheduler: those that should fire now, and stale
+/// ones that should be marked suppressed without firing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DueEmailTriggers {
+    /// Triggers to submit for recent inbox mail.
+    pub triggers: Vec<Trigger>,
+    /// Ids of old unnotified emails to mark notified without a trigger.
+    pub stale_ids: Vec<String>,
+}
+
+/// Emails that are due to become `email_received` triggers at `now`.
+///
+/// Only enabled `email_received` rules cause emission. Emails received within
+/// `window_hours` of `now` become triggers; older unnotified emails (for
+/// example the history on a first mail sync) are returned as `stale_ids` so
+/// the caller marks them notified without firing. Emails outside an inbox
+/// mailbox are always stale.
+pub async fn due_email_triggers(
+    ledger: &Ledger,
+    rules: &[Rule],
+    now: DateTime<Utc>,
+    window_hours: u64,
+) -> Result<DueEmailTriggers, AgencyError> {
+    let has_rule = rules
+        .iter()
+        .any(|rule| rule.enabled && rule.trigger.kind == RuleTriggerKind::EmailReceived);
+    if !has_rule {
+        return Ok(DueEmailTriggers::default());
+    }
+    let window = i64::try_from(window_hours)
+        .ok()
+        .and_then(chrono::Duration::try_hours)
+        .unwrap_or_else(|| chrono::Duration::days(365 * 100));
+    let pending = ledger.unnotified_emails(MAX_EMAILS_PER_TICK).await?;
+    let mut due = DueEmailTriggers::default();
+    for email in pending {
+        let fresh = email.is_inbox() && now.signed_duration_since(email.received_at) <= window;
+        if fresh {
+            due.triggers.push(email_received_trigger(&email, now));
+        } else {
+            due.stale_ids.push(email.id);
+        }
+    }
+    Ok(due)
 }
 
 #[cfg(test)]
@@ -403,6 +474,115 @@ type = "notify"
 title = "Reminder: {{reminder_title}}"
 body = "{{reminder_notes}}"
 "#;
+
+    const EMAIL_RULE: &str = r#"
+name = "email.watch"
+[trigger]
+kind = "email_received"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "{{subject}}"
+body = "{{from}}"
+"#;
+
+    fn sample_email(
+        id: &str,
+        folder: &str,
+        received_at: DateTime<Utc>,
+        subject: &str,
+    ) -> EmailRecord {
+        EmailRecord {
+            id: id.into(),
+            account: "outlook".into(),
+            folder: folder.into(),
+            source_path: format!("/mail/{id}.emlx"),
+            source_mtime: 1,
+            message_id: Some(format!("<{id}@example.com>")),
+            subject: subject.into(),
+            from_name: Some("Shop".into()),
+            from_email: "shop@example.com".into(),
+            to_addrs: Some("me@example.com".into()),
+            received_at,
+            snippet: "Tickets go on sale soon.".into(),
+            ingested_at: received_at,
+            notified_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn due_email_triggers_fire_for_fresh_inbox_mail_only() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-20T12:00:00Z");
+        let fresh_at = now - chrono::Duration::minutes(5);
+        for email in [
+            sample_email("email:x:mid:fresh", "Inbox", fresh_at, "Tickets on sale"),
+            sample_email(
+                "email:x:mid:old",
+                "Inbox",
+                now - chrono::Duration::days(10),
+                "Old news",
+            ),
+            sample_email("email:x:mid:archive", "All Mail", fresh_at, "Archived mail"),
+        ] {
+            ledger.upsert_email(&email).await.unwrap();
+        }
+        let rule = timer_rule(EMAIL_RULE);
+
+        // No rule: nothing emitted and nothing marked stale.
+        assert_eq!(
+            due_email_triggers(&ledger, &[], now, 72).await.unwrap(),
+            DueEmailTriggers::default()
+        );
+
+        let due = due_email_triggers(&ledger, std::slice::from_ref(&rule), now, 72)
+            .await
+            .unwrap();
+        assert_eq!(due.triggers.len(), 1);
+        let trigger = &due.triggers[0];
+        assert_eq!(trigger.kind, TriggerKind::Connector);
+        assert_eq!(trigger.dedupe_key, "email.received:email:x:mid:fresh");
+        assert_eq!(trigger.anchor(), Some(fresh_at));
+        assert!(trigger.tags.contains(&"src:email".to_string()));
+        match &trigger.payload {
+            TriggerPayload::EmailReceived(payload) => {
+                assert_eq!(payload.email_id, "email:x:mid:fresh");
+                assert_eq!(payload.account, "outlook");
+                assert_eq!(payload.folder, "Inbox");
+                assert_eq!(payload.subject, "Tickets on sale");
+                assert_eq!(payload.from_email, "shop@example.com");
+                assert_eq!(payload.from_name.as_deref(), Some("Shop"));
+                assert_eq!(payload.received_at, fresh_at);
+                assert_eq!(payload.snippet, "Tickets go on sale soon.");
+            }
+            other => panic!("expected email payload, got {other:?}"),
+        }
+        let mut stale = due.stale_ids;
+        stale.sort();
+        assert_eq!(
+            stale,
+            vec![
+                "email:x:mid:archive".to_string(),
+                "email:x:mid:old".to_string()
+            ]
+        );
+
+        // Marking notified clears them; nothing remains for the next tick.
+        assert!(
+            ledger
+                .mark_email_notified("email:x:mid:fresh", now)
+                .await
+                .unwrap()
+        );
+        for id in ["email:x:mid:archive", "email:x:mid:old"] {
+            ledger.mark_email_notified(id, now).await.unwrap();
+        }
+        assert_eq!(
+            due_email_triggers(&ledger, &[rule], now, 72).await.unwrap(),
+            DueEmailTriggers::default()
+        );
+    }
 
     #[tokio::test]
     async fn due_reminder_triggers_only_fire_when_a_rule_exists() {

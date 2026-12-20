@@ -47,6 +47,8 @@ pub fn urgency(trigger: &Trigger, now: DateTime<Utc>) -> f64 {
         TriggerPayload::Timer(_) => 0.5,
         // A reminder is due now: the most urgent thing Mimir can hold.
         TriggerPayload::ReminderDue(_) => 1.0,
+        // Fresh mail deserves a look, below an imminent event or due reminder.
+        TriggerPayload::EmailReceived(_) => 0.6,
     }
 }
 

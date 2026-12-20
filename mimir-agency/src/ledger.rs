@@ -18,6 +18,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 
 use crate::actions::DeliverAction;
 use crate::context::ContextBlock;
+use crate::email::EmailRecord;
 use crate::error::AgencyError;
 use crate::event::{CalendarEvent, EventKind};
 use crate::outbox::{OutboxEntry, OutboxStatus};
@@ -144,6 +145,8 @@ pub struct RetentionPolicy {
     pub closed_reminders: chrono::Duration,
     /// Finished (delivered or failed) outbox entries are removed after this age.
     pub outbox: chrono::Duration,
+    /// Email index records are removed after this age.
+    pub emails: chrono::Duration,
 }
 
 impl Default for RetentionPolicy {
@@ -154,6 +157,7 @@ impl Default for RetentionPolicy {
             decisions: chrono::Duration::days(180),
             closed_reminders: chrono::Duration::days(180),
             outbox: chrono::Duration::days(180),
+            emails: chrono::Duration::days(90),
         }
     }
 }
@@ -171,6 +175,8 @@ pub struct Pruned {
     pub reminders: u64,
     /// Finished (delivered or failed) outbox entries deleted.
     pub outbox: u64,
+    /// Email index records deleted.
+    pub emails: u64,
 }
 
 /// The operational ledger.
@@ -281,6 +287,22 @@ const SCHEMA: &[&str] = &[
         last_error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS emails (
+        id TEXT PRIMARY KEY,
+        account TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        source_path TEXT NOT NULL,
+        source_mtime INTEGER NOT NULL DEFAULT 0,
+        message_id TEXT,
+        subject TEXT NOT NULL,
+        from_name TEXT,
+        from_email TEXT NOT NULL,
+        to_addrs TEXT,
+        received_at TEXT NOT NULL,
+        snippet TEXT NOT NULL,
+        ingested_at TEXT NOT NULL,
+        notified_at TEXT
     )",
 ];
 
@@ -941,6 +963,161 @@ impl Ledger {
     }
 
     // -----------------------------------------------------------------------
+    // Email index
+    // -----------------------------------------------------------------------
+
+    /// Insert or update an email record. Returns `true` when the record is
+    /// new (an existing record keeps its `notified_at` and `ingested_at`).
+    pub async fn upsert_email(&self, email: &EmailRecord) -> Result<bool, AgencyError> {
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO emails (id, account, folder, source_path, source_mtime,
+                message_id, subject, from_name, from_email, to_addrs, received_at, snippet,
+                ingested_at, notified_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&email.id)
+        .bind(&email.account)
+        .bind(&email.folder)
+        .bind(&email.source_path)
+        .bind(email.source_mtime)
+        .bind(&email.message_id)
+        .bind(&email.subject)
+        .bind(&email.from_name)
+        .bind(&email.from_email)
+        .bind(&email.to_addrs)
+        .bind(fmt_ts(email.received_at))
+        .bind(&email.snippet)
+        .bind(fmt_ts(email.ingested_at))
+        .bind(email.notified_at.map(fmt_ts))
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1;
+        if !inserted {
+            sqlx::query(
+                "UPDATE emails SET account = ?, folder = ?, source_path = ?, source_mtime = ?,
+                    message_id = ?, subject = ?, from_name = ?, from_email = ?, to_addrs = ?,
+                    received_at = ?, snippet = ?
+                 WHERE id = ?",
+            )
+            .bind(&email.account)
+            .bind(&email.folder)
+            .bind(&email.source_path)
+            .bind(email.source_mtime)
+            .bind(&email.message_id)
+            .bind(&email.subject)
+            .bind(&email.from_name)
+            .bind(&email.from_email)
+            .bind(&email.to_addrs)
+            .bind(fmt_ts(email.received_at))
+            .bind(&email.snippet)
+            .bind(&email.id)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(inserted)
+    }
+
+    fn row_to_email(row: &sqlx::sqlite::SqliteRow) -> Result<EmailRecord, AgencyError> {
+        Ok(EmailRecord {
+            id: row.try_get("id")?,
+            account: row.try_get("account")?,
+            folder: row.try_get("folder")?,
+            source_path: row.try_get("source_path")?,
+            source_mtime: row.try_get("source_mtime")?,
+            message_id: row.try_get("message_id")?,
+            subject: row.try_get("subject")?,
+            from_name: row.try_get("from_name")?,
+            from_email: row.try_get("from_email")?,
+            to_addrs: row.try_get("to_addrs")?,
+            received_at: parse_ts(row.try_get("received_at")?)?,
+            snippet: row.try_get("snippet")?,
+            ingested_at: parse_ts(row.try_get("ingested_at")?)?,
+            notified_at: parse_opt_ts(row.try_get("notified_at")?)?,
+        })
+    }
+
+    /// Fetch an email record by id.
+    pub async fn email(&self, id: &str) -> Result<Option<EmailRecord>, AgencyError> {
+        let row = sqlx::query(
+            "SELECT id, account, folder, source_path, source_mtime, message_id, subject,
+                from_name, from_email, to_addrs, received_at, snippet, ingested_at, notified_at
+             FROM emails WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(Self::row_to_email).transpose()
+    }
+
+    /// Recent emails, newest first.
+    pub async fn emails(&self, limit: u32) -> Result<Vec<EmailRecord>, AgencyError> {
+        let limit = i64::from(limit.clamp(1, 500));
+        let rows = sqlx::query(
+            "SELECT id, account, folder, source_path, source_mtime, message_id, subject,
+                from_name, from_email, to_addrs, received_at, snippet, ingested_at, notified_at
+             FROM emails ORDER BY received_at DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::row_to_email).collect()
+    }
+
+    /// Number of email records in the index.
+    pub async fn email_count(&self) -> Result<u32, AgencyError> {
+        let row = sqlx::query("SELECT COUNT(*) AS count FROM emails")
+            .fetch_one(&self.pool)
+            .await?;
+        let count: i64 = row.try_get("count")?;
+        Ok(u32::try_from(count).unwrap_or(0))
+    }
+
+    /// Known source files and their modification times, so a mail scan can
+    /// skip unchanged files.
+    pub async fn email_source_mtimes(&self) -> Result<BTreeMap<String, i64>, AgencyError> {
+        let rows = sqlx::query("SELECT source_path, source_mtime FROM emails")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut map = BTreeMap::new();
+        for row in &rows {
+            let path: String = row.try_get("source_path")?;
+            let mtime: i64 = row.try_get("source_mtime")?;
+            map.insert(path, mtime);
+        }
+        Ok(map)
+    }
+
+    /// Emails whose trigger has not been emitted or suppressed yet.
+    pub async fn unnotified_emails(&self, limit: u32) -> Result<Vec<EmailRecord>, AgencyError> {
+        let limit = i64::from(limit.clamp(1, 500));
+        let rows = sqlx::query(
+            "SELECT id, account, folder, source_path, source_mtime, message_id, subject,
+                from_name, from_email, to_addrs, received_at, snippet, ingested_at, notified_at
+             FROM emails WHERE notified_at IS NULL ORDER BY received_at ASC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::row_to_email).collect()
+    }
+
+    /// Mark an email's trigger as emitted (or deliberately suppressed).
+    pub async fn mark_email_notified(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AgencyError> {
+        let result =
+            sqlx::query("UPDATE emails SET notified_at = ? WHERE id = ? AND notified_at IS NULL")
+                .bind(fmt_ts(now))
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    // -----------------------------------------------------------------------
     // Delivery outbox
     // -----------------------------------------------------------------------
 
@@ -1526,12 +1703,18 @@ impl Ledger {
         .execute(&self.pool)
         .await?
         .rows_affected();
+        let emails = sqlx::query("DELETE FROM emails WHERE received_at < ?")
+            .bind(fmt_ts(now - policy.emails))
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
         Ok(Pruned {
             triggers,
             webhook_events,
             decisions,
             reminders,
             outbox,
+            emails,
         })
     }
 }
@@ -2084,6 +2267,28 @@ mod tests {
             ledger.create_outbox_entry(entry).await.unwrap();
         }
 
+        // Old and fresh email index records.
+        let mut old_email = EmailRecord {
+            id: "email:test:old".into(),
+            account: "outlook".into(),
+            folder: "Inbox".into(),
+            source_path: "/mail/old.emlx".into(),
+            source_mtime: 0,
+            message_id: Some("<old@example.com>".into()),
+            subject: "Old mail".into(),
+            from_name: None,
+            from_email: "sender@example.com".into(),
+            to_addrs: None,
+            received_at: at("2026-05-01T08:00:00Z"),
+            snippet: "Old".into(),
+            ingested_at: at("2026-05-01T08:00:00Z"),
+            notified_at: None,
+        };
+        ledger.upsert_email(&old_email).await.unwrap();
+        old_email.id = "email:test:fresh".into();
+        old_email.received_at = at("2026-12-18T08:00:00Z");
+        ledger.upsert_email(&old_email).await.unwrap();
+
         let pruned = ledger.prune(now, RetentionPolicy::default()).await.unwrap();
         assert_eq!(
             pruned,
@@ -2092,9 +2297,12 @@ mod tests {
                 webhook_events: 1,
                 decisions: 1,
                 reminders: 1,
-                outbox: 1
+                outbox: 1,
+                emails: 1
             }
         );
+        assert!(ledger.email("email:test:old").await.unwrap().is_none());
+        assert!(ledger.email("email:test:fresh").await.unwrap().is_some());
         let reminder_ids: Vec<String> = ledger
             .reminders(true, 20)
             .await
@@ -2436,6 +2644,71 @@ mod tests {
         assert_eq!(ledger.outbox_entries(true, 10).await.unwrap().len(), 2);
         let counts = ledger.outbox_status_counts().await.unwrap();
         assert_eq!(counts.get("delivered"), Some(&2));
+    }
+
+    fn sample_email_record(id: &str, received: &str) -> EmailRecord {
+        EmailRecord {
+            id: id.into(),
+            account: "outlook".into(),
+            folder: "Inbox".into(),
+            source_path: format!("/mail/{id}.emlx"),
+            source_mtime: 42,
+            message_id: Some(format!("<{id}@example.com>")),
+            subject: format!("Subject {id}"),
+            from_name: Some("Sender".into()),
+            from_email: "sender@example.com".into(),
+            to_addrs: Some("me@example.com".into()),
+            received_at: at(received),
+            snippet: "Snippet".into(),
+            ingested_at: at("2026-12-20T12:00:00Z"),
+            notified_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn emails_upsert_and_track_notification_state() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-20T12:00:00Z");
+        let first = sample_email_record("e1", "2026-12-20T10:00:00Z");
+        let second = sample_email_record("e2", "2026-12-20T11:00:00Z");
+        assert!(ledger.upsert_email(&first).await.unwrap());
+        assert!(ledger.upsert_email(&second).await.unwrap());
+        assert_eq!(ledger.email("e1").await.unwrap(), Some(first.clone()));
+        assert_eq!(ledger.email_count().await.unwrap(), 2);
+        assert_eq!(
+            ledger
+                .emails(10)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["e2", "e1"]
+        );
+        let mtimes = ledger.email_source_mtimes().await.unwrap();
+        assert_eq!(mtimes.get("/mail/e1.emlx"), Some(&42));
+
+        assert!(ledger.mark_email_notified("e1", now).await.unwrap());
+        assert!(!ledger.mark_email_notified("e1", now).await.unwrap());
+        // Re-syncing an existing message updates its fields but keeps state.
+        let mut updated = first.clone();
+        updated.subject = "Updated subject".into();
+        updated.source_mtime = 43;
+        assert!(!ledger.upsert_email(&updated).await.unwrap());
+        let stored = ledger.email("e1").await.unwrap().unwrap();
+        assert_eq!(stored.subject, "Updated subject");
+        assert_eq!(stored.source_mtime, 43);
+        assert_eq!(stored.notified_at, Some(now));
+        assert_eq!(
+            ledger
+                .unnotified_emails(10)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["e2"]
+        );
     }
 
     #[tokio::test]

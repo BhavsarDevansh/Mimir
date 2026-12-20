@@ -17,6 +17,7 @@ path = "src/main.rs"
 mimir-agency = { path = "../mimir-agency" }
 mimir-calendar = { path = "../mimir-calendar" }
 mimir-core = { path = "../mimir-core" }
+mimir-mail = { path = "../mimir-mail" }
 mimir-memory = { path = "../mimir-memory" }
 anyhow = "1.0"
 async-trait = { workspace = true }

@@ -13,6 +13,7 @@ The workspace is small and layered. Respect the dependency direction:
 | `mimir-agency` | Triggers, TOML rules, scoring, policy, SQLite operational ledger, engine, approvals, actions, scheduler, webhook verification. |
 | `mimir-memory` | The `Memory` trait, Hindsight REST adapter, admin helpers, in-memory fake, document-id and tag conventions. Depends on no other Mimir crate. |
 | `mimir-calendar` | iCalendar parsing and CalDAV transport. Depends on no other Mimir crate. |
+| `mimir-mail` | Deterministic Apple Mail `.emlx` / RFC 822 email parsing. Depends on no other Mimir crate. |
 
 `mimir-agency` and `mimir-core` depend on `mimir-memory`; never add a dependency from `mimir-memory` upward into agency, core, or the binary.
 
@@ -27,7 +28,7 @@ The workspace is small and layered. Respect the dependency direction:
 These are the invariants that keep the rethink intact. A change that breaks one of them is wrong even if it compiles.
 
 - **Hindsight is the memory.** Mimir never builds a second knowledge store. Anything a human would ask a question about — facts, people, preferences, history, documents — belongs in Hindsight.
-- **The ledger is operational state only.** The SQLite database at `<data_dir>/ledger.sqlite` holds events, reminders, triggers, decisions, approvals, the delivery outbox, rule state, webhook dedupe, and cursors. It is never a source of knowledge. Rule of thumb: *if a human would ask a question about it, it belongs in Hindsight; if the system needs it to run safely, it belongs in the ledger.*
+- **The ledger is operational state only.** The SQLite database at `<data_dir>/ledger.sqlite` holds events, the email index (bounded metadata + snippet), reminders, triggers, decisions, approvals, the delivery outbox, rule state, webhook dedupe, and cursors. It is never a source of knowledge. Rule of thumb: *if a human would ask a question about it, it belongs in Hindsight; if the system needs it to run safely, it belongs in the ledger.*
 - **One memory boundary.** All memory access goes through `mimir_memory::Memory` (retain / recall / reflect / mental_model). Hindsight's wire format lives only in `mimir-memory` and never leaks into agency, core, or CLI code. Evidence is referenced by opaque memory/document ids.
 - **Hindsight is an external dependency.** Talk to it only through its public HTTP API. Do not fork, vendor, or patch Hindsight; keep its adapter swappable and its client types private to `mimir-memory`.
 - **One personal bank, shared with other agents.** The bank (default `devansh`) is also written by other local agents, so every Mimir write must follow the conventions: document ids are `mimir:<source>:<stable-id>` via `conventions::document_id` (re-retaining replaces instead of duplicating), tags are namespaced lowercase slugs via `conventions::tag` (`src:`, `dom:`, `kind:`, `ent:`, `outcome:`, `rule:`, `feedback:`), and `RetainDoc::validate()` must pass before any network call.

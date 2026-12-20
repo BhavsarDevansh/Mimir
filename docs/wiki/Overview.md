@@ -141,6 +141,18 @@ Deliveries are tracked in an outbox. If a delivery fails — Home Assistant is d
 
 Every time you approve or reject a suggestion, Mimir remembers it — as plain feedback in Hindsight so the memory system can refine your preferences, and as a deterministic signal it uses itself. If you reject three suggestions from the same rule in a row, Mimir becomes more cautious with that rule: its cooldown (if it has one) is stretched to twice the length (up to a week), and an `autonomous` rule drops back to asking first (`managed`) until your decisions turn around. The reason is written on the decision, so `mimir decisions` shows why. When you accept three suggestions from a `managed` rule in a row, `mimir rules stats` suggests promoting it to `autonomous` — Mimir won't change the rule file for you. Run `mimir rules stats` any time to see per-rule decision counts, approvals, and streaks.
 
+## Email (Apple Mail)
+
+Mimir can read the email already on your Mac in Apple Mail — both Outlook and Gmail accounts — with no passwords. Turn it on by setting `[email] mail_root = "~/Library/Mail"` in the config and granting the terminal you start Mimir from **Full Disk Access** (System Settings → Privacy & Security → Full Disk Access). Then:
+
+```bash
+mimir email sync      # index inbox mail now
+mimir email list      # recent inbox mail Mimir has seen
+mimir email search visa
+```
+
+The daemon re-scans the mail store every few minutes (`[email] sync_interval_secs`) and fires an `email_received` trigger for new inbox mail received in the last 72 hours (`trigger_window_hours`); existing mail from the first sync is indexed quietly without triggering anything. Write rules on that trigger with optional `from` and `subject` filters — `examples/rules/email_watch.toml` shows an agent-run rule that drafts a brief for emails about tickets going on sale. When you ask Mimir a question in `mimir run` or `mimir chat` (or a rule runs the agent), it can search your received mail itself with the `email_search` tool — for example to check whether a visa confirmation ever arrived. Mail stays where it is: the ledger only keeps a short preview of recent inbox mail, full bodies are read from Mail when searched, and nothing is copied into Hindsight unless the agent chooses to remember it.
+
 ## Memory hygiene
 
 Because one bank is shared, Mimir is strict about what it writes: prose that reads like a sentence about you or your world goes into the fact content; ids, rule names and event types go into metadata. If you write memory yourself with `mimir memory remember`, write it the same way. Mimir treats memory as read-write with one simple rule: remembers and updates are automatic, forgets are inboxed. When the agent learns something it writes it straight away, and it updates a fact by replacing the same document id (re-importing a calendar event, or `memory_remember` with an existing document id). When it believes a memory is wrong or obsolete, it does not delete anything — the proposal appears in your inbox titled "Forget memory: <document id>" with its reason. Approve it to delete the document and everything derived from it; reject it to leave memory untouched. You can always delete something yourself with `mimir memory forget <document-id>`.
@@ -157,5 +169,6 @@ Because one bank is shared, Mimir is strict about what it writes: prose that rea
 - **`mimir status` says the daemon is not running.** Check `<data_dir>/mimir.log`; make sure Hindsight is up (`curl http://127.0.0.1:8888/health`).
 - **Webhooks aren't arriving.** Run `mimir hooks list` to check the registration, make sure `daemon.webhook_secret` matches, and confirm the daemon is running (`mimir doctor` checks config, rules, Hindsight, LLM config, and the daemon in one go).
 - **A suggestion never appears.** Confirm the rule file loads (`mimir rules list`), the event is within the look-ahead window (`mimir events`), and look at `mimir decisions` — a matching rule that ignored or skipped always leaves a record explaining why.
+- **Email rules never fire.** Check `[email] mail_root` is set, `mimir doctor` says the email check is ok, and `mimir email sync` finds files. New mail must arrive in Apple Mail's inbox and be received within `trigger_window_hours`; run `mimir decisions` to see whether the email matched a rule.
 - **`mimir calendar import` fails.** If Hindsight is unreachable the import stops before storing anything, so you can safely retry once it is back.
 - **Recall is slow.** Hindsight's reranker dominates recall latency. The daemon is asynchronous so this mostly affects the first suggestion after a trigger; precomputed mental models keep the harness's standing context fast.

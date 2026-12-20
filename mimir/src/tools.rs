@@ -1,5 +1,7 @@
 //! Binary-level typed tools backed by Mimir's own state (the ledger).
 
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use mimir_agency::reminder::MAX_REMINDER_HORIZON_DAYS;
@@ -15,6 +17,8 @@ use uuid::Uuid;
 pub const TOOL_CALENDAR_SEARCH: &str = "calendar_search";
 /// Tool name: schedule an internal Mimir reminder.
 pub const TOOL_CREATE_REMINDER: &str = "create_reminder";
+/// Tool name: search the local email archive.
+pub const TOOL_EMAIL_SEARCH: &str = "email_search";
 
 /// Maximum length of a forget-proposal document id or reason.
 const MAX_FORGET_ID_CHARS: usize = 200;
@@ -223,6 +227,126 @@ impl Tool for CreateReminderTool {
             reminder.title,
             reminder.due_at.to_rfc3339()
         ))
+    }
+}
+
+/// Searches received mail in the local Apple Mail store by text, sender,
+/// subject, and date. Deep dives only: results are bounded and nothing is
+/// ingested into the ledger or Hindsight by a search.
+pub struct EmailSearchTool {
+    mail_root: Option<PathBuf>,
+}
+
+impl EmailSearchTool {
+    /// Build the tool for a resolved mail-store root (`None` disables it).
+    pub fn new(mail_root: Option<PathBuf>) -> Self {
+        Self { mail_root }
+    }
+}
+
+#[async_trait]
+impl Tool for EmailSearchTool {
+    fn name(&self) -> &str {
+        TOOL_EMAIL_SEARCH
+    }
+
+    fn description(&self) -> &str {
+        "Search the user's local email archive (Apple Mail) for received messages by words, sender, subject, or date. Returns compact matches with dates, senders, subjects, and snippets. Use for deep dives such as checking whether an email confirms a visa, booking, or order."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Words to find in the subject, sender, or body (all words must match, case-insensitive)." },
+                "from": { "type": "string", "description": "Only mail whose sender name or address contains this text." },
+                "subject": { "type": "string", "description": "Only mail whose subject contains this text." },
+                "since": { "type": "string", "description": "Only mail received on or after this RFC 3339 time." },
+                "until": { "type": "string", "description": "Only mail received on or before this RFC 3339 time." },
+                "limit": { "type": "integer", "description": "Maximum matches to return (1-20, default 10)." }
+            },
+            "additionalProperties": false
+        })
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let Some(root) = self.mail_root.clone() else {
+            return Err(ToolError::Failed(
+                "email sense is not configured: set [email] mail_root in the config".into(),
+            ));
+        };
+        let optional = |key: &str| -> Option<String> {
+            args.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let parse_time = |key: &str| -> Result<Option<DateTime<Utc>>, ToolError> {
+            let Some(raw) = optional(key) else {
+                return Ok(None);
+            };
+            DateTime::parse_from_rfc3339(&raw)
+                .map(|value| Some(value.with_timezone(&Utc)))
+                .map_err(|e| ToolError::InvalidArgs(format!("invalid `{key}`: {e}")))
+        };
+        let query = optional("query");
+        let from = optional("from");
+        let subject = optional("subject");
+        let since = parse_time("since")?;
+        let until = parse_time("until")?;
+        if let (Some(since), Some(until)) = (since, until)
+            && until < since
+        {
+            return Err(ToolError::InvalidArgs(
+                "`until` must not be before `since`".into(),
+            ));
+        }
+        if query.is_none()
+            && from.is_none()
+            && subject.is_none()
+            && since.is_none()
+            && until.is_none()
+        {
+            return Err(ToolError::InvalidArgs(
+                "provide at least one of `query`, `from`, `subject`, `since`, `until`".into(),
+            ));
+        }
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 20) as usize)
+            .unwrap_or(10);
+        let search = crate::mail_source::MailSearchQuery {
+            query,
+            from,
+            subject,
+            since,
+            until,
+            limit,
+        };
+        let hits = tokio::task::spawn_blocking(move || {
+            crate::mail_source::search_mail_store(&root, &search)
+        })
+        .await
+        .map_err(|e| ToolError::Failed(format!("email search task failed: {e}")))?;
+        if hits.is_empty() {
+            return Ok("No matching emails.".to_string());
+        }
+        let mut out = format!("{} matching email(s), newest first:", hits.len());
+        for hit in hits {
+            out.push_str(&format!(
+                "\n- {} {} | {} | {} | mailbox: {} | id: {}\n  {}",
+                hit.received_at.format("%Y-%m-%d"),
+                hit.received_at.format("%H:%M UTC"),
+                hit.from,
+                hit.subject,
+                hit.folder,
+                hit.email_id,
+                hit.snippet
+            ));
+        }
+        Ok(out.chars().take(6000).collect())
     }
 }
 
@@ -520,5 +644,74 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
+    }
+
+    fn write_fixture_emlx(path: &std::path::Path, from: &str, subject: &str, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = format!(
+            "From: {from}\r\nSubject: {subject}\r\nDate: {}\r\nMessage-Id: <{}@example.com>\r\n\r\n{body}\r\n",
+            Utc::now().to_rfc2822(),
+            subject.replace(' ', "-")
+        );
+        std::fs::write(path, format!("{}\n{}", raw.len(), raw)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn email_search_tool_requires_configuration_and_valid_arguments() {
+        let unconfigured = EmailSearchTool::new(None);
+        let err = unconfigured
+            .call(json!({"query": "visa"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Failed(_)), "{err:?}");
+        assert!(err.to_string().contains("mail_root"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let tool = EmailSearchTool::new(Some(dir.path().to_path_buf()));
+        let err = tool.call(json!({})).await.unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArgs(_)));
+        let err = tool
+            .call(json!({"since": "2026-12-20T00:00:00Z", "until": "2026-12-19T00:00:00Z"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArgs(_)));
+    }
+
+    #[tokio::test]
+    async fn email_search_tool_finds_mail_in_the_local_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = dir.path().join("V10").join("11111111-AAAA");
+        std::fs::create_dir_all(account.join("Sync Issues.mbox")).unwrap();
+        write_fixture_emlx(
+            &account.join("Inbox.mbox/abc/Data/Messages/1.emlx"),
+            "Visa Office <visa@example.gov>",
+            "Your visa application",
+            "Your visa has been approved.",
+        );
+        write_fixture_emlx(
+            &account.join("Archive.mbox/abc/Data/Messages/2.emlx"),
+            "Shop <shop@example.com>",
+            "Order shipped",
+            "Your parcel is on its way.",
+        );
+        write_fixture_emlx(
+            &account.join("Sent Items.mbox/abc/Data/Messages/3.emlx"),
+            "Me <me@example.com>",
+            "Visa question",
+            "Did my visa arrive?",
+        );
+        let tool = EmailSearchTool::new(Some(dir.path().to_path_buf()));
+        let out = tool.call(json!({"query": "visa"})).await.unwrap();
+        assert!(out.contains("Your visa application"), "{out}");
+        assert!(out.contains("visa@example.gov"), "{out}");
+        assert!(out.contains("mailbox: Inbox"), "{out}");
+        assert!(!out.contains("Visa question"), "sent mail excluded: {out}");
+
+        let by_subject = tool.call(json!({"subject": "ORDER"})).await.unwrap();
+        assert!(by_subject.contains("Order shipped"), "{by_subject}");
+        assert!(by_subject.contains("mailbox: Archive"), "{by_subject}");
+
+        let none = tool.call(json!({"query": "zebra"})).await.unwrap();
+        assert_eq!(none, "No matching emails.");
     }
 }

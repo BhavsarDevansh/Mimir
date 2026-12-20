@@ -32,7 +32,9 @@ calendar `.ics` → typed `CalendarEvent` + Hindsight document (same stable id) 
 
 ## Known follow-ups
 
-The current direction and delivery order live in `docs/roadmap.md` (email sense, structured LLM proposals).
+The current direction and delivery order live in `docs/roadmap.md` (structured LLM proposals).
+
+The email sense spans `mimir-mail` (deterministic `.emlx`/MIME parsing), `mimir-agency::email` (EmailRecord + stable ids), the ledger's `emails` table, and `mimir/src/mail_source.rs` (Apple Mail-store sync and on-demand search). `mimir email sync/list/search` and the `email_search` tool sit on top; the daemon scans on `[email] sync_interval_secs` and emits `email_received` triggers for fresh inbox mail.
 
 Internal reminders live in `mimir-agency::reminder` and the ledger's `reminders` table; `due_reminder_triggers` emits a `reminder_due` trigger only while an enabled `reminder_due` rule exists, and the CLI (`mimir reminders`) plus the typed `create_reminder` tool (in `mimir/src/tools.rs`) create and manage them.
 

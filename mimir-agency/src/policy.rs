@@ -167,6 +167,8 @@ mod tests {
                 within: None,
                 tags: vec![],
                 schedule: None,
+                from: None,
+                subject: None,
             },
             evidence: None,
             context: vec![],

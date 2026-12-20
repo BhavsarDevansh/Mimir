@@ -38,6 +38,8 @@ pub enum RuleTriggerKind {
     Timer,
     /// An internal reminder coming due.
     ReminderDue,
+    /// A new email arriving in an inbox mailbox.
+    EmailReceived,
 }
 
 /// The trigger half of a rule.
@@ -60,6 +62,14 @@ pub struct RuleTrigger {
     /// `every <duration>` (UTC-aligned interval).
     #[serde(default)]
     pub schedule: Option<String>,
+    /// For `email_received`: only mail whose sender name/address contains
+    /// this text (case-insensitive).
+    #[serde(default)]
+    pub from: Option<String>,
+    /// For `email_received`: only mail whose subject contains this text
+    /// (case-insensitive).
+    #[serde(default)]
+    pub subject: Option<String>,
 }
 
 impl RuleTrigger {
@@ -96,6 +106,29 @@ impl RuleTrigger {
             // Each timer rule gets its own trigger, named after the rule.
             (RuleTriggerKind::Timer, TriggerPayload::Timer(payload)) => payload.rule == rule_name,
             (RuleTriggerKind::ReminderDue, TriggerPayload::ReminderDue(_)) => true,
+            (RuleTriggerKind::EmailReceived, TriggerPayload::EmailReceived(email)) => {
+                if let Some(from) = &self.from {
+                    let needle = from.trim().to_lowercase();
+                    if !needle.is_empty() {
+                        let haystack = match &email.from_name {
+                            Some(name) if !name.trim().is_empty() => {
+                                format!("{name} <{}>", email.from_email).to_lowercase()
+                            }
+                            _ => email.from_email.to_lowercase(),
+                        };
+                        if !haystack.contains(&needle) {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(subject) = &self.subject {
+                    let needle = subject.trim().to_lowercase();
+                    if !needle.is_empty() && !email.subject.to_lowercase().contains(&needle) {
+                        return false;
+                    }
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -633,6 +666,27 @@ pub fn template_vars(trigger: &Trigger, rule_name: &str) -> BTreeMap<&'static st
             vars.insert("time", r.due_at.format("%H:%M UTC").to_string());
             vars.insert("document_id", r.source_document.clone().unwrap_or_default());
         }
+        TriggerPayload::EmailReceived(e) => {
+            vars.insert("email_id", e.email_id.clone());
+            vars.insert("account", e.account.clone());
+            vars.insert("folder", e.folder.clone());
+            vars.insert("subject", e.subject.clone());
+            vars.insert("title", e.subject.clone());
+            vars.insert("from_email", e.from_email.clone());
+            vars.insert("from_name", e.from_name.clone().unwrap_or_default());
+            let from_display = match &e.from_name {
+                Some(name) if !name.trim().is_empty() => {
+                    format!("{name} <{}>", e.from_email)
+                }
+                _ => e.from_email.clone(),
+            };
+            vars.insert("from", from_display);
+            vars.insert("received_at", e.received_at.to_rfc3339());
+            vars.insert("date", e.received_at.format("%A %-d %B %Y").to_string());
+            vars.insert("time", e.received_at.format("%H:%M UTC").to_string());
+            vars.insert("snippet", e.snippet.clone());
+            vars.insert("email_snippet", e.snippet.clone());
+        }
     }
     vars
 }
@@ -975,6 +1029,88 @@ body = "{{date}} {{time}} {{reminder_notes}}"
             render_template("Reminder: {{reminder_title}}", &vars),
             "Reminder: Check visa"
         );
+    }
+
+    #[test]
+    fn email_received_rule_filters_and_renders_vars() {
+        let rule = RuleSet::parse_rule(
+            r#"
+name = "email.tickets"
+[trigger]
+kind = "email_received"
+from = "ticketmaster"
+subject = "on sale"
+[action]
+type = "notify"
+title = "{{subject}}"
+body = "{{from}} said {{snippet}} at {{time}}"
+"#,
+        )
+        .unwrap();
+        let received_at = DateTime::parse_from_rfc3339("2026-12-20T09:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let make = |from_name: Option<&str>, from_email: &str, subject: &str| {
+            Trigger::new(
+                TriggerKind::Connector,
+                "email.received:email:outlook:mid:1",
+                received_at,
+                vec!["src:email".into()],
+                TriggerPayload::EmailReceived(crate::trigger::EmailReceived {
+                    email_id: "email:outlook:mid:1".into(),
+                    account: "outlook".into(),
+                    folder: "Inbox".into(),
+                    subject: subject.into(),
+                    from_email: from_email.into(),
+                    from_name: from_name.map(str::to_string),
+                    received_at,
+                    snippet: "Tickets go on sale Friday".into(),
+                }),
+            )
+        };
+        let matching = make(
+            Some("Ticketmaster"),
+            "news@ticketmaster.com",
+            "Tickets ON SALE Friday",
+        );
+        assert!(
+            rule.trigger
+                .matches("email.tickets", &matching, received_at)
+        );
+        assert!(!rule.trigger.matches(
+            "email.tickets",
+            &make(Some("Ticketmaster"), "news@ticketmaster.com", "Newsletter"),
+            received_at
+        ));
+        assert!(!rule.trigger.matches(
+            "email.tickets",
+            &make(Some("Sam"), "sam@example.com", "Tickets on sale"),
+            received_at
+        ));
+        // The sender filter also matches the display name.
+        assert!(rule.trigger.matches(
+            "email.tickets",
+            &make(
+                Some("Ticketmaster UK"),
+                "other@example.com",
+                "Tickets on sale"
+            ),
+            received_at
+        ));
+
+        let vars = template_vars(&matching, "email.tickets");
+        assert_eq!(vars["email_id"], "email:outlook:mid:1");
+        assert_eq!(vars["account"], "outlook");
+        assert_eq!(vars["folder"], "Inbox");
+        assert_eq!(vars["subject"], "Tickets ON SALE Friday");
+        assert_eq!(vars["title"], "Tickets ON SALE Friday");
+        assert_eq!(vars["from_email"], "news@ticketmaster.com");
+        assert_eq!(vars["from_name"], "Ticketmaster");
+        assert_eq!(vars["from"], "Ticketmaster <news@ticketmaster.com>");
+        assert_eq!(vars["snippet"], "Tickets go on sale Friday");
+        assert_eq!(vars["date"], "Sunday 20 December 2026");
+        assert_eq!(vars["time"], "09:30 UTC");
+        assert_eq!(vars["received_at"], "2026-12-20T09:30:00+00:00");
     }
 
     #[test]

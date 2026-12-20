@@ -28,13 +28,14 @@ use uuid::Uuid;
 
 use crate::calendar_import::events_from_ical;
 use crate::cli::{
-    CalendarCommand, Cli, Commands, HooksCommand, MemoryCommand, RemindersCommand, RulesCommand,
+    CalendarCommand, Cli, Commands, EmailCommand, HooksCommand, MemoryCommand, RemindersCommand,
+    RulesCommand,
 };
 use crate::client::DaemonClient;
 use crate::harness_runner::HarnessRunner;
 use crate::tools::{
-    CalendarSearchTool, CreateReminderTool, ProposeForgetTool, TOOL_CALENDAR_SEARCH,
-    TOOL_CREATE_REMINDER,
+    CalendarSearchTool, CreateReminderTool, EmailSearchTool, ProposeForgetTool,
+    TOOL_CALENDAR_SEARCH, TOOL_CREATE_REMINDER, TOOL_EMAIL_SEARCH,
 };
 
 /// The Hindsight webhook events Mimir subscribes to when registering.
@@ -151,9 +152,15 @@ async fn build_harness(
     full.register(Arc::new(CalendarSearchTool::new(ledger.clone())));
     full.register(Arc::new(CreateReminderTool::new(ledger.clone())));
     full.register(Arc::new(ProposeForgetTool::new(ledger)));
+    let mail_root = config.email.resolved_mail_root();
+    let email_search_enabled = mail_root.is_some();
+    full.register(Arc::new(EmailSearchTool::new(mail_root)));
     let mut names = default_tool_names();
     names.push(TOOL_CALENDAR_SEARCH.to_string());
     names.push(TOOL_CREATE_REMINDER.to_string());
+    if email_search_enabled {
+        names.push(TOOL_EMAIL_SEARCH.to_string());
+    }
     let tools = Arc::new(full.subset(&names));
     let harness = Harness::new(
         llm,
@@ -244,6 +251,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Commands::Memory { command } => cmd_memory(config_arg.as_ref(), command).await,
         Commands::Calendar { command } => cmd_calendar(config_arg.as_ref(), command).await,
         Commands::Reminders { command } => cmd_reminders(config_arg.as_ref(), command).await,
+        Commands::Email { command } => cmd_email(config_arg.as_ref(), command).await,
         Commands::Hooks { command } => cmd_hooks(config_arg.as_ref(), command).await,
         Commands::Reload { json } => cmd_reload(config_arg.as_ref(), json).await,
         Commands::Doctor { json } => cmd_doctor(config_arg.as_ref(), json).await,
@@ -711,6 +719,16 @@ fn rule_trigger_summary(rule: &Rule) -> String {
             None => "timer".to_string(),
         },
         RuleTriggerKind::ReminderDue => "reminder_due".to_string(),
+        RuleTriggerKind::EmailReceived => {
+            let mut parts = vec!["email_received".to_string()];
+            if let Some(from) = &rule.trigger.from {
+                parts.push(format!("from={from}"));
+            }
+            if let Some(subject) = &rule.trigger.subject {
+                parts.push(format!("subject={subject}"));
+            }
+            parts.join(" ")
+        }
     }
 }
 
@@ -1220,6 +1238,148 @@ async fn close_reminder(ledger: &Ledger, id: &str, done: bool, json: bool) -> Re
 }
 
 // ---------------------------------------------------------------------------
+// email
+// ---------------------------------------------------------------------------
+
+fn resolve_mail_root(config: &Config, override_root: Option<PathBuf>) -> Result<PathBuf> {
+    let root = override_root
+        .or_else(|| config.email.resolved_mail_root())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no email mail_root configured: set [email] mail_root in the config or pass --root"
+            )
+        })?;
+    if !root.exists() {
+        bail!("mail root {} does not exist", root.display());
+    }
+    Ok(root)
+}
+
+fn parse_optional_time(raw: Option<&str>, flag: &str) -> Result<Option<DateTime<Utc>>> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    DateTime::parse_from_rfc3339(raw)
+        .map(|value| Some(value.with_timezone(&Utc)))
+        .map_err(|e| anyhow::anyhow!("invalid {flag}: {e}"))
+}
+
+async fn cmd_email(config_arg: Option<&PathBuf>, command: EmailCommand) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    match command {
+        EmailCommand::Sync { root, json } => {
+            let root = resolve_mail_root(&config, root)?;
+            let ledger = Ledger::open(&config.ledger_path())
+                .await
+                .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
+            let report = crate::mail_source::sync_mail_store(&root, &ledger, Utc::now()).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Synced {}: {} new, {} updated, {} unchanged, {} error(s) ({} file(s) scanned).",
+                    root.display(),
+                    report.new,
+                    report.updated,
+                    report.skipped_unchanged,
+                    report.errors,
+                    report.files
+                );
+            }
+            Ok(())
+        }
+        EmailCommand::List { limit, json } => {
+            let ledger = Ledger::open(&config.ledger_path())
+                .await
+                .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
+            let emails = ledger.emails(limit).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&emails)?);
+                return Ok(());
+            }
+            if emails.is_empty() {
+                println!("No emails indexed yet. Sync with `mimir email sync`.");
+                return Ok(());
+            }
+            for email in &emails {
+                println!(
+                    "{}  [{}/{}]  {}  —  {}  ({})",
+                    fmt_time(email.received_at),
+                    email.account,
+                    email.folder,
+                    email.from_display(),
+                    email.subject,
+                    email.id
+                );
+            }
+            Ok(())
+        }
+        EmailCommand::Search {
+            query,
+            from,
+            subject,
+            since,
+            until,
+            limit,
+            json,
+        } => {
+            let root = resolve_mail_root(&config, None)?;
+            let since = parse_optional_time(since.as_deref(), "--since")?;
+            let until = parse_optional_time(until.as_deref(), "--until")?;
+            if let (Some(since), Some(until)) = (since, until)
+                && until < since
+            {
+                bail!("--until must not be before --since");
+            }
+            let query = query
+                .map(|q| q.trim().to_string())
+                .filter(|q| !q.is_empty());
+            let from = from.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            let subject = subject
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            if query.is_none()
+                && from.is_none()
+                && subject.is_none()
+                && since.is_none()
+                && until.is_none()
+            {
+                bail!("provide a query or one of --from, --subject, --since, --until");
+            }
+            let search = crate::mail_source::MailSearchQuery {
+                query,
+                from,
+                subject,
+                since,
+                until,
+                limit: limit as usize,
+            };
+            let hits = crate::mail_source::search_mail_store(&root, &search);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+                return Ok(());
+            }
+            if hits.is_empty() {
+                println!("No matching emails.");
+                return Ok(());
+            }
+            for hit in &hits {
+                println!(
+                    "{}  [{}]  {}  —  {}  ({})\n    {}",
+                    fmt_time(hit.received_at),
+                    hit.folder,
+                    hit.from,
+                    hit.subject,
+                    hit.email_id,
+                    hit.snippet
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // calendar
 // ---------------------------------------------------------------------------
 
@@ -1645,6 +1805,44 @@ async fn cmd_doctor(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
             }
         } else {
             checks.push(("outbox".into(), true, "no ledger yet".into()));
+        }
+        match config.email.resolved_mail_root() {
+            None => checks.push((
+                "email".into(),
+                true,
+                "not configured (optional; set [email] mail_root)".into(),
+            )),
+            Some(root) => {
+                let readable = std::fs::read_dir(&root).is_ok();
+                if !readable {
+                    checks.push((
+                        "email".into(),
+                        false,
+                        format!(
+                            "{} is not readable — grant Full Disk Access to the terminal/Mimir or fix [email] mail_root",
+                            root.display()
+                        ),
+                    ));
+                } else {
+                    let indexed = if config.ledger_path().exists() {
+                        match Ledger::open(&config.ledger_path()).await {
+                            Ok(ledger) => ledger
+                                .email_count()
+                                .await
+                                .map(|count| format!("{count} indexed"))
+                                .unwrap_or_else(|e| format!("ledger error: {e}")),
+                            Err(e) => format!("ledger error: {e}"),
+                        }
+                    } else {
+                        "not synced yet".to_string()
+                    };
+                    checks.push((
+                        "email".into(),
+                        true,
+                        format!("{} readable ({indexed})", root.display()),
+                    ));
+                }
+            }
         }
     }
     if json {

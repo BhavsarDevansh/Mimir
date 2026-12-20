@@ -46,8 +46,51 @@ pub struct Config {
     pub daemon: DaemonConfig,
     /// Outbound action settings (email drafts, Home Assistant, CalDAV).
     pub actions: ActionsConfig,
+    /// Email sense settings (Apple Mail local store).
+    pub email: EmailConfig,
     /// Optional path overrides (defaults are derived from the OS dirs).
     pub paths: PathsConfig,
+}
+
+/// Email sense settings for reading the local Apple Mail store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmailConfig {
+    /// Root of the Apple Mail store (e.g. `~/Library/Mail`). `None` disables
+    /// the email sense; on macOS the daemon process needs Full Disk Access to
+    /// read it.
+    pub mail_root: Option<PathBuf>,
+    /// How often the daemon scans the mail store, in seconds (0 disables
+    /// periodic scans; `mimir email sync` still works).
+    pub sync_interval_secs: u64,
+    /// Only emails received within this many hours become `email_received`
+    /// triggers; older unnotified mail is indexed silently.
+    pub trigger_window_hours: u64,
+}
+
+impl Default for EmailConfig {
+    fn default() -> Self {
+        Self {
+            mail_root: None,
+            sync_interval_secs: 300,
+            trigger_window_hours: 72,
+        }
+    }
+}
+
+impl EmailConfig {
+    /// The configured mail root with a leading `~` resolved to the home dir.
+    pub fn resolved_mail_root(&self) -> Option<PathBuf> {
+        let raw = self.mail_root.as_ref()?;
+        let text = raw.to_string_lossy();
+        if text == "~" {
+            return dirs::home_dir();
+        }
+        if let Some(rest) = text.strip_prefix("~/") {
+            return dirs::home_dir().map(|home| home.join(rest));
+        }
+        Some(raw.clone())
+    }
 }
 
 /// Outbound action settings for deliverers beyond notifications.
@@ -328,6 +371,11 @@ impl Config {
                 self.daemon.webhook_secret = Some(v);
             }
         }
+        if let Ok(v) = std::env::var("MIMIR_MAIL_ROOT") {
+            if !v.trim().is_empty() {
+                self.email.mail_root = Some(PathBuf::from(v));
+            }
+        }
     }
 
     /// Data directory: override, else `$XDG_DATA_HOME/mimir` (or the platform
@@ -424,6 +472,12 @@ notifications = "system"
 # url = "https://caldav.example.com/cal/"
 # username = "you@example.com"
 # password_env = "CALDAV_PW"           # or token_env = "CALDAV_TOKEN"
+
+[email]
+# Apple Mail local store (macOS; the process needs Full Disk Access)
+# mail_root = "~/Library/Mail"
+# sync_interval_secs = 300        # daemon scan cadence (0 = manual `mimir email sync`)
+# trigger_window_hours = 72       # only mail received within this window fires email_received
 
 [paths]
 # data_dir = "~/.local/share/mimir"
@@ -529,6 +583,38 @@ password = "cal-secret-password"
         let cfg: Config = toml::from_str(&text).unwrap();
         assert_eq!(cfg.daemon.webhook_secret.as_deref(), Some("abc123"));
         assert!(!text.contains("set-a-secret-and-register-it-with-hindsight"));
+    }
+
+    #[test]
+    fn email_config_parses_with_defaults_and_tilde_expansion() {
+        let default = EmailConfig::default();
+        assert_eq!(default.mail_root, None);
+        assert_eq!(default.sync_interval_secs, 300);
+        assert_eq!(default.trigger_window_hours, 72);
+        assert_eq!(default.resolved_mail_root(), None);
+
+        let cfg: Config = toml::from_str(
+            "[email]\nmail_root = \"/tmp/Mail\"\nsync_interval_secs = 60\ntrigger_window_hours = 24\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.email.mail_root, Some(PathBuf::from("/tmp/Mail")));
+        assert_eq!(cfg.email.sync_interval_secs, 60);
+        assert_eq!(cfg.email.trigger_window_hours, 24);
+        assert_eq!(
+            cfg.email.resolved_mail_root(),
+            Some(PathBuf::from("/tmp/Mail"))
+        );
+
+        let tilde = EmailConfig {
+            mail_root: Some(PathBuf::from("~/Library/Mail")),
+            ..EmailConfig::default()
+        };
+        let resolved = tilde.resolved_mail_root().unwrap();
+        assert!(
+            resolved.ends_with(PathBuf::from("Library/Mail")),
+            "{}",
+            resolved.display()
+        );
     }
 
     #[test]

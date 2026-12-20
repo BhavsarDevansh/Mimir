@@ -9,6 +9,7 @@ mod context_provider;
 mod daemon;
 mod delivery;
 mod harness_runner;
+mod mail_source;
 mod server;
 mod tools;
 

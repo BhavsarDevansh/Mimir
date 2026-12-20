@@ -1,0 +1,22 @@
+# Example rule: review incoming emails whose subject mentions tickets.
+# Requires the email sense: set `[email] mail_root = "~/Library/Mail"` in the
+# config (and grant Full Disk Access on macOS).
+name = "email.tickets"
+description = "Suggest a brief when an email mentions tickets going on sale"
+version = 1
+cooldown = "1h"
+
+[trigger]
+kind = "email_received"
+subject = "ticket"
+
+[policy]
+mode = "managed"
+
+[action]
+type = "agent_run"
+goal = "Review this email from {{from}} with subject \"{{subject}}\": {{snippet}}. If it needs action or a reminder, write a short brief telling the user what to do and when."
+tools = ["memory_recall", "get_current_time"]
+max_turns = 3
+max_seconds = 60
+notify_title = "Email: {{subject}}"

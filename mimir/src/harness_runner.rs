@@ -15,8 +15,8 @@ use mimir_core::tools::builtins::default_registry;
 use mimir_memory::Memory;
 
 use crate::tools::{
-    CalendarSearchTool, CreateReminderTool, ProposeForgetTool, TOOL_CALENDAR_SEARCH,
-    TOOL_CREATE_REMINDER,
+    CalendarSearchTool, CreateReminderTool, EmailSearchTool, ProposeForgetTool,
+    TOOL_CALENDAR_SEARCH, TOOL_CREATE_REMINDER, TOOL_EMAIL_SEARCH,
 };
 
 /// Runs bounded agent harnesses for daemon-triggered rules.
@@ -24,6 +24,7 @@ pub struct HarnessRunner {
     llm: Arc<LlmClient>,
     tools: Arc<ToolRegistry>,
     config: HarnessConfig,
+    email_search_enabled: bool,
 }
 
 impl HarnessRunner {
@@ -40,6 +41,9 @@ impl HarnessRunner {
         tools.register(Arc::new(CalendarSearchTool::new(ledger.clone())));
         tools.register(Arc::new(CreateReminderTool::new(ledger.clone())));
         tools.register(Arc::new(ProposeForgetTool::new(ledger)));
+        let mail_root = config.email.resolved_mail_root();
+        let email_search_enabled = mail_root.is_some();
+        tools.register(Arc::new(EmailSearchTool::new(mail_root)));
         let harness_config = HarnessConfig {
             max_rounds: config.agent.max_rounds,
             max_seconds: config.agent.max_seconds,
@@ -54,6 +58,7 @@ impl HarnessRunner {
             llm: Arc::new(llm),
             tools: Arc::new(tools),
             config: harness_config,
+            email_search_enabled,
         })
     }
 }
@@ -65,6 +70,9 @@ impl AgentRunner for HarnessRunner {
             let mut names = default_tool_names();
             names.push(TOOL_CALENDAR_SEARCH.to_string());
             names.push(TOOL_CREATE_REMINDER.to_string());
+            if self.email_search_enabled {
+                names.push(TOOL_EMAIL_SEARCH.to_string());
+            }
             names
         } else {
             request.tools.clone()

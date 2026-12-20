@@ -41,6 +41,30 @@ pub enum TriggerPayload {
     Timer(TimerFired),
     /// An internal reminder came due.
     ReminderDue(ReminderDue),
+    /// A new email arrived in an inbox mailbox.
+    EmailReceived(EmailReceived),
+}
+
+/// Typed payload for a received email.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmailReceived {
+    /// Stable email id.
+    pub email_id: String,
+    /// Account label (e.g. `outlook`).
+    pub account: String,
+    /// Mailbox name (e.g. `Inbox`).
+    pub folder: String,
+    /// Subject line.
+    pub subject: String,
+    /// Sender address.
+    pub from_email: String,
+    /// Sender display name, if any.
+    #[serde(default)]
+    pub from_name: Option<String>,
+    /// When the message was sent/received (UTC).
+    pub received_at: DateTime<Utc>,
+    /// Short preview of the body.
+    pub snippet: String,
 }
 
 /// Typed payload for an internal reminder coming due.
@@ -170,6 +194,7 @@ impl Trigger {
             TriggerPayload::EventUpcoming(event) => Some(event.starts_at),
             TriggerPayload::Timer(timer) => Some(timer.scheduled_for.with_timezone(&Utc)),
             TriggerPayload::ReminderDue(reminder) => Some(reminder.due_at),
+            TriggerPayload::EmailReceived(email) => Some(email.received_at),
             TriggerPayload::MemoryChanged(_) => None,
         }
     }
@@ -199,6 +224,13 @@ impl Trigger {
             ),
             TriggerPayload::ReminderDue(r) => {
                 format!("reminder {} due {}", r.title, r.due_at.to_rfc3339())
+            }
+            TriggerPayload::EmailReceived(e) => {
+                let from = match &e.from_name {
+                    Some(name) => format!("{name} <{}>", e.from_email),
+                    None => e.from_email.clone(),
+                };
+                format!("email from {from}: {}", e.subject)
             }
         }
     }

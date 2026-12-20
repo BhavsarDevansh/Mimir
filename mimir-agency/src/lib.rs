@@ -28,6 +28,7 @@
 pub mod actions;
 pub mod clock;
 pub mod context;
+pub mod email;
 pub mod engine;
 pub mod error;
 pub mod event;
@@ -50,6 +51,7 @@ pub use actions::{
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use context::{ContextBlock, ContextProvider, NoopContextProvider};
+pub use email::EmailRecord;
 pub use engine::{AgencyEngine, DecisionOutcome, DryRunReport};
 pub use error::AgencyError;
 pub use event::{
@@ -63,10 +65,11 @@ pub use reminder::{Reminder, ReminderStatus};
 pub use rule::{ContextSource, Rule, RuleDeliver, RuleSet, parse_duration};
 pub use schedule::Schedule;
 pub use scheduler::{
-    due_event_triggers, due_reminder_triggers, due_timer_triggers, reminder_due_trigger,
-    upcoming_event_trigger,
+    DueEmailTriggers, due_email_triggers, due_event_triggers, due_reminder_triggers,
+    due_timer_triggers, email_received_trigger, reminder_due_trigger, upcoming_event_trigger,
 };
 pub use scoring::Score;
 pub use trigger::{
-    EventUpcoming, MemoryChanged, ReminderDue, TimerFired, Trigger, TriggerKind, TriggerPayload,
+    EmailReceived, EventUpcoming, MemoryChanged, ReminderDue, TimerFired, Trigger, TriggerKind,
+    TriggerPayload,
 };

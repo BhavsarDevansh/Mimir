@@ -1083,7 +1083,7 @@ async fn init_writes_a_webhook_secret_into_the_new_config() {
 fn example_rules_parse() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/rules");
     let set = mimir_agency::RuleSet::from_dir(&dir).expect("example rules should load");
-    assert_eq!(set.len(), 6);
+    assert_eq!(set.len(), 7);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1621,6 +1621,180 @@ async fn agent_forget_proposal_is_inboxed_and_approval_deletes_the_document() {
         .filter(|req| req.method == "DELETE")
         .count();
     assert_eq!(deletes, 1, "approval should delete the document once");
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}
+
+fn write_emlx_fixture(
+    path: &Path,
+    from: &str,
+    subject: &str,
+    date: &chrono::DateTime<Utc>,
+    body: &str,
+) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let raw = format!(
+        "From: {from}\r\nTo: me@example.com\r\nSubject: {subject}\r\nDate: {}\r\nMessage-Id: <{}@example.com>\r\n\r\n{body}\r\n",
+        date.to_rfc2822(),
+        subject.replace(' ', "-")
+    );
+    std::fs::write(path, format!("{}\n{}", raw.len(), raw)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn email_sense_indexes_apple_mail_triggers_rules_and_searches() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "healthy"})))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mail_root = dir.path().join("Mail");
+    let account = mail_root.join("V10").join("11111111-AAAA");
+    std::fs::create_dir_all(account.join("Sync Issues.mbox")).unwrap();
+    let now = Utc::now();
+    write_emlx_fixture(
+        &account.join("Inbox.mbox/abc/Data/Messages/1.emlx"),
+        "Ticketmaster <news@ticketmaster.com>",
+        "Tickets on sale Friday",
+        &(now - ChronoDuration::minutes(5)),
+        "Tickets for the concert go on sale Friday at 9am.",
+    );
+    write_emlx_fixture(
+        &account.join("Inbox.mbox/abc/Data/Messages/2.emlx"),
+        "Visa Office <visa@example.gov>",
+        "Your visa application",
+        &(now - ChronoDuration::days(10)),
+        "Your visa has been approved.",
+    );
+    write_emlx_fixture(
+        &account.join("Archive.mbox/abc/Data/Messages/3.emlx"),
+        "Visa Office <visa@example.gov>",
+        "Visa appointment booked",
+        &(now - ChronoDuration::days(60)),
+        "Your visa appointment is booked for Monday.",
+    );
+    write_emlx_fixture(
+        &account.join("Sent Items.mbox/abc/Data/Messages/4.emlx"),
+        "Me <me@example.com>",
+        "Re: visa question",
+        &(now - ChronoDuration::days(9)),
+        "Thanks for confirming the visa.",
+    );
+
+    let config = write_config_with(
+        &dir,
+        &server.uri(),
+        port,
+        &format!(
+            "[email]\nmail_root = \"{}\"\nsync_interval_secs = 1\ntrigger_window_hours = 72",
+            mail_root.display()
+        ),
+    );
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    std::fs::write(
+        rules_dir.join("email_tickets.toml"),
+        r#"
+name = "email.tickets"
+[trigger]
+kind = "email_received"
+subject = "tickets"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Mail: {{subject}}"
+body = "{{from}} — {{snippet}}"
+"#,
+    )
+    .unwrap();
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+
+    // The daemon syncs the mail store on its tick, emits an email trigger for
+    // the recent inbox mail, and delivers the rule notification.
+    let mut fired = false;
+    for _ in 0..80 {
+        let out = run_mimir(&config, &["decisions", "--json"]).await;
+        if out.status.success() {
+            let decisions = json_output(&out).await;
+            if decisions.as_array().is_some_and(|items| {
+                items.iter().any(|d| {
+                    d["rule_name"] == "email.tickets"
+                        && d["outcome"] == "notified"
+                        && d["reason"]
+                            .as_str()
+                            .is_some_and(|r| r.contains("Mail: Tickets on sale Friday"))
+                })
+            }) {
+                fired = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(fired, "recent inbox email should trigger the email rule");
+
+    // Two inbox emails are indexed; the old one is suppressed, not triggered.
+    let out = run_mimir(&config, &["email", "list", "--json"]).await;
+    assert!(out.status.success(), "email list failed: {}", stderr(&out));
+    let listed = json_output(&out).await;
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(listed[0]["subject"], "Tickets on sale Friday");
+    assert_eq!(listed[0]["account"], "outlook");
+    assert_eq!(listed[0]["folder"], "Inbox");
+
+    // Searching the local store finds inbox + archive mail, never sent mail.
+    let out = run_mimir(&config, &["email", "search", "visa", "--json"]).await;
+    assert!(
+        out.status.success(),
+        "email search failed: {}",
+        stderr(&out)
+    );
+    let hits = json_output(&out).await;
+    let hits = hits.as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(hits.iter().all(|h| h["subject"] != "Re: visa question"));
+    assert!(hits.iter().any(|h| h["folder"] == "Archive"));
+
+    // A later sync does not fire the same email again.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let out = run_mimir(&config, &["decisions", "--json"]).await;
+    let decisions = json_output(&out).await;
+    let count = decisions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["rule_name"] == "email.tickets")
+        .count();
+    assert_eq!(count, 1, "one decision per email: {decisions}");
+
+    // Manual sync is idempotent.
+    let out = run_mimir(&config, &["email", "sync", "--json"]).await;
+    assert!(out.status.success(), "email sync failed: {}", stderr(&out));
+    let report = json_output(&out).await;
+    assert_eq!(report["new"], 0);
+    assert_eq!(report["files"], 2);
+
+    // Doctor reports the email check as ok.
+    let out = run_mimir(&config, &["doctor", "--json"]).await;
+    assert!(out.status.success(), "doctor failed: {}", stderr(&out));
+    let checks = json_output(&out).await;
+    assert!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "email" && c["ok"] == true),
+        "{checks}"
+    );
 
     let stop = run_mimir(&config, &["stop"]).await;
     assert!(stop.status.success(), "stop failed: {}", stderr(&stop));

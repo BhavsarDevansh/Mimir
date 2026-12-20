@@ -10,7 +10,7 @@ version = 1               # default 1; recorded in every decision
 cooldown = "12h"          # optional; e.g. "90m", "2h 30m"
 
 [trigger]
-kind = "event_upcoming"   # "event_upcoming", "memory_changed", "timer", or "reminder_due"
+kind = "event_upcoming"   # "event_upcoming", "memory_changed", "timer", "reminder_due", or "email_received"
 
 [evidence]                # optional
 recall_query = "What do I know about {{title}} and my travel preferences?"
@@ -104,6 +104,30 @@ title = "Reminder: {{reminder_title}}"
 body = "Reminder due {{reminder_due}} UTC.\n{{reminder_notes}}"
 ```
 
+### `kind = "email_received"`
+
+Matches new inbox mail indexed by the email sense (Apple Mail local store; see `[email] mail_root`). The scheduler emits one trigger per message (`email.received:<email id>`) for inbox mail received within `[email] trigger_window_hours` (default 72); older mail from a first sync is indexed silently. Optional filters narrow the rule:
+
+| Field | Meaning |
+|---|---|
+| `from` | Only mail whose sender display name or email address contains this text (case-insensitive). |
+| `subject` | Only mail whose subject contains this text (case-insensitive). |
+
+```toml
+name = "email.tickets"
+[trigger]
+kind = "email_received"
+subject = "ticket"
+[policy]
+mode = "managed"
+[action]
+type = "notify"
+title = "Email: {{subject}}"
+body = "From {{from}} — {{snippet}}"
+```
+
+`examples/rules/email_watch.toml` is a ready-to-copy agent-run version.
+
 ## Evidence
 
 | Field | Meaning |
@@ -140,6 +164,7 @@ The deterministic score is `0.3 + 0.4*urgency + 0.2*evidence + 0.1*has_mental_mo
 - Memory-change urgency: 0.3.
 - Timer urgency: 0.5 (the slot is due by design).
 - Reminder urgency: 1.0 (an internal reminder is due now).
+- Email urgency: 0.6 (fresh mail is worth a look, below an imminent event or due reminder).
 - Evidence: `min(1, evidence_count / 5)`.
 
 Policy order: cooldown → mode → `min_score` → quiet hours.
@@ -165,7 +190,7 @@ The adjustment is recomputed on every evaluation from the last five decisions, s
 
 ### `type = "agent_run"`
 
-Runs the bounded harness with the rendered `goal`, the gathered evidence, context packs and mental model as context, and only the tools named in `tools` (empty = the default tool set). The default tool set is `memory_recall`, `memory_remember`, `memory_forget`, `get_current_time`, `get_weather`, `calendar_search` (a typed Rust tool over Mimir's calendar ledger: `from`/`to` RFC 3339, optional `query`, `limit`), and `create_reminder` (schedules an internal reminder from a `title` plus either `due_at` RFC 3339 or `in` duration such as `3d`, optional `notes` and `source_document`). Remembers and updates are automatic: `memory_remember` writes immediately and replaces a document when given an existing `document_id` (it refuses Mimir-managed ids `mimir:calendar:…` and `mimir:feedback:…`). Forgets are inboxed: `memory_forget` takes a `document_id` and a `reason` and only queues an approval (`deliver=memory_forget`); the document is deleted when you approve it and untouched if you reject it. `memory_reflect` is slow and opt-in (name it in `tools`); `memory_recall` uses the fast low-budget retrieval unless the rule sets `evidence.budget`.
+Runs the bounded harness with the rendered `goal`, the gathered evidence, context packs and mental model as context, and only the tools named in `tools` (empty = the default tool set). The default tool set is `memory_recall`, `memory_remember`, `memory_forget`, `get_current_time`, `get_weather`, `calendar_search` (a typed Rust tool over Mimir's calendar ledger: `from`/`to` RFC 3339, optional `query`, `limit`), `create_reminder` (schedules an internal reminder from a `title` plus either `due_at` RFC 3339 or `in` duration such as `3d`, optional `notes` and `source_document`), and — when `[email] mail_root` is configured — `email_search` (searches received mail in the local Apple Mail store by `query` words, `from`, `subject`, `since`, `until`, `limit`). Remembers and updates are automatic: `memory_remember` writes immediately and replaces a document when given an existing `document_id` (it refuses Mimir-managed ids `mimir:calendar:…` and `mimir:feedback:…`). Forgets are inboxed: `memory_forget` takes a `document_id` and a `reason` and only queues an approval (`deliver=memory_forget`); the document is deleted when you approve it and untouched if you reject it. `memory_reflect` is slow and opt-in (name it in `tools`); `memory_recall` uses the fast low-budget retrieval unless the rule sets `evidence.budget`.
 
 - `max_turns` overrides the harness round budget.
 - `max_seconds` overrides the wall-clock budget.
@@ -249,6 +274,8 @@ For `memory_changed`: `event`, `document_id`, `summary`, `trigger_id`, `rule_nam
 For `timer`: `scheduled_for` (RFC 3339 with local offset), `date` (local, e.g. `Monday 21 December 2026`), `time` (local `HH:MM`), `schedule` (the rule's schedule expression), `rule` (the rule name), `trigger_id`, `rule_name`, `dedupe_key`.
 
 For `reminder_due`: `reminder_id`, `reminder_title`, `reminder_due` (RFC 3339 UTC), `reminder_notes`, `reminder_source` (e.g. `cli`, `tool`, `email`), `reminder_document` (the Hindsight document the reminder came from, if any), plus the aliases `title`, `date`, `time` (`HH:MM UTC`), and `document_id`, along with `trigger_id`, `rule_name`, `dedupe_key`.
+
+For `email_received`: `email_id`, `account`, `folder`, `subject` (also aliased as `title`), `from` (`Name <address>` or the address), `from_email`, `from_name`, `received_at` (RFC 3339 UTC), `date`, `time` (`HH:MM UTC`), `snippet` (also `email_snippet`), along with `trigger_id`, `rule_name`, `dedupe_key`.
 
 ## Testing a rule
 

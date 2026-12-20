@@ -123,6 +123,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: Option<RemindersCommand>,
     },
+    /// Email sense: sync the Apple Mail store, list indexed mail, or search.
+    Email {
+        /// The email action.
+        #[command(subcommand)]
+        command: EmailCommand,
+    },
     /// Manage Hindsight webhooks for memory-change triggers.
     Hooks {
         /// The hooks action.
@@ -286,6 +292,52 @@ pub enum MemoryCommand {
     Forget {
         /// The document id, e.g. mimir:calendar:default:uid-1.
         document_id: String,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `mimir email` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum EmailCommand {
+    /// Scan the Apple Mail store and index inbox mail into the ledger.
+    Sync {
+        /// Mail store root (overrides `[email] mail_root`).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recently indexed inbox mail from the ledger.
+    List {
+        /// Maximum emails to show.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search received mail in the local Apple Mail store.
+    Search {
+        /// Words to find in subject, sender, or body.
+        query: Option<String>,
+        /// Only mail whose sender name or address contains this text.
+        #[arg(long)]
+        from: Option<String>,
+        /// Only mail whose subject contains this text.
+        #[arg(long)]
+        subject: Option<String>,
+        /// Only mail received on or after this RFC 3339 time.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only mail received on or before this RFC 3339 time.
+        #[arg(long)]
+        until: Option<String>,
+        /// Maximum matches to show.
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
         /// Print raw JSON.
         #[arg(long)]
         json: bool,

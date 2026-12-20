@@ -9,8 +9,8 @@ use anyhow::Context;
 use mimir_agency::outbox::MAX_OUTBOX_PER_TICK;
 use mimir_agency::{
     AgencyEngine, Clock, Deliverer, Ledger, Notifier, RetentionPolicy, RuleSet, SystemClock,
-    SystemNotifier, Trigger, TriggerPayload, due_event_triggers, due_reminder_triggers,
-    due_timer_triggers,
+    SystemNotifier, Trigger, TriggerPayload, due_email_triggers, due_event_triggers,
+    due_reminder_triggers, due_timer_triggers,
 };
 use mimir_memory::{HindsightMemory, Memory};
 use tokio::sync::{mpsc, watch};
@@ -238,6 +238,11 @@ async fn run_scheduler(
     let interval = Duration::from_secs(config.daemon.scheduler_interval_secs.max(1));
     const PRUNE_EVERY: Duration = Duration::from_secs(3600);
     let mut last_prune: Option<tokio::time::Instant> = None;
+    let mail_root = config.email.resolved_mail_root();
+    let mail_auto_sync = mail_root.is_some() && config.email.sync_interval_secs > 0;
+    let mail_sync_interval = Duration::from_secs(config.email.sync_interval_secs.max(1));
+    let mail_trigger_window_hours = config.email.trigger_window_hours;
+    let mut last_mail_sync: Option<tokio::time::Instant> = None;
     loop {
         let now = clock.now();
         if last_prune.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
@@ -263,6 +268,23 @@ async fn run_scheduler(
                 Err(e) => warn!(error = %e, "ledger prune failed"),
             }
             last_prune = Some(tokio::time::Instant::now());
+        }
+        if let Some(root) = &mail_root
+            && mail_auto_sync
+            && last_mail_sync.is_none_or(|at| at.elapsed() >= mail_sync_interval)
+        {
+            match crate::mail_source::sync_mail_store(root, engine.ledger(), now).await {
+                Ok(report) if report.new + report.updated > 0 => info!(
+                    new = report.new,
+                    updated = report.updated,
+                    files = report.files,
+                    errors = report.errors,
+                    "email sync indexed mail"
+                ),
+                Ok(_) => {}
+                Err(e) => warn!(error = %e, "email sync failed"),
+            }
+            last_mail_sync = Some(tokio::time::Instant::now());
         }
         match due_event_triggers(engine.ledger(), now, lookahead).await {
             Ok(triggers) => {
@@ -333,6 +355,37 @@ async fn run_scheduler(
                 }
             }
             Err(e) => warn!(error = %e, "failed to load due reminders"),
+        }
+        match due_email_triggers(engine.ledger(), &rules, now, mail_trigger_window_hours).await {
+            Ok(due) => {
+                for id in due.stale_ids {
+                    if let Err(e) = engine.ledger().mark_email_notified(&id, now).await {
+                        warn!(error = %e, email_id = %id, "failed to mark old email suppressed");
+                    }
+                }
+                for trigger in due.triggers {
+                    let email_id = match &trigger.payload {
+                        TriggerPayload::EmailReceived(payload) => Some(payload.email_id.clone()),
+                        _ => None,
+                    };
+                    match engine.submit_trigger(&trigger).await {
+                        Ok(inserted) => {
+                            if let Some(email_id) = &email_id
+                                && let Err(e) =
+                                    engine.ledger().mark_email_notified(email_id, now).await
+                            {
+                                warn!(error = %e, email_id = %email_id, "failed to mark email notified");
+                            }
+                            if inserted {
+                                info!(dedupe_key = %trigger.dedupe_key, "scheduler emitted email trigger");
+                                let _ = trigger_tx.send(trigger);
+                            }
+                        }
+                        Err(e) => warn!(error = %e, "failed to submit email trigger"),
+                    }
+                }
+            }
+            Err(e) => warn!(error = %e, "failed to load pending emails"),
         }
         match engine.retry_due_outbox(now, MAX_OUTBOX_PER_TICK).await {
             Ok(report) if report.attempted > 0 => info!(

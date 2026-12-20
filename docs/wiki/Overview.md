@@ -135,6 +135,8 @@ By default a rule's suggestion becomes a desktop notification when you approve i
 
 `mimir inbox` shows each suggestion's `deliver=` kind before you approve it; approving runs the stored delivery and records the outcome as feedback. See `docs/rules.md` for the full field reference.
 
+Deliveries are tracked in an outbox. If a delivery fails — Home Assistant is down, the calendar server rejects the request — Mimir keeps the attempt, schedules a retry with growing gaps (a minute, two minutes, four, eight; five attempts in total), and shows it in `mimir outbox`. A failed suggestion shows `failed` in `mimir inbox --all`; retry it straight away with `mimir retry APPROVAL-ID` once the service is back. `mimir status` shows how many deliveries are waiting or failed, and `mimir doctor` flags any delivery that gave up.
+
 ## Mimir learns from your decisions
 
 Every time you approve or reject a suggestion, Mimir remembers it — as plain feedback in Hindsight so the memory system can refine your preferences, and as a deterministic signal it uses itself. If you reject three suggestions from the same rule in a row, Mimir becomes more cautious with that rule: its cooldown (if it has one) is stretched to twice the length (up to a week), and an `autonomous` rule drops back to asking first (`managed`) until your decisions turn around. The reason is written on the decision, so `mimir decisions` shows why. When you accept three suggestions from a `managed` rule in a row, `mimir rules stats` suggests promoting it to `autonomous` — Mimir won't change the rule file for you. Run `mimir rules stats` any time to see per-rule decision counts, approvals, and streaks.

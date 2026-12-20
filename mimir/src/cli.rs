@@ -79,6 +79,26 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Retry the delivery of a failed approval.
+    Retry {
+        /// The approval id from `mimir inbox --all`.
+        id: String,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the delivery outbox (pending retries and failed deliveries).
+    Outbox {
+        /// Include delivered entries.
+        #[arg(long)]
+        all: bool,
+        /// Maximum entries to show.
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect the loaded rules.
     Rules {
         /// The rule action.

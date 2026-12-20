@@ -72,7 +72,7 @@ Every evaluated rule produces a `DecisionRecord` (rule name + version, score, ou
 
 Approvals are the user's inbox: pending, executed, rejected, or failed. `approve` delivers the stored `DeliverAction`, marks the approval executed, and retains a feedback document (`mimir:feedback:<approval-id>`, tags `outcome:accepted`, `rule:<name>`) with plain prose about what the user approved. `reject` retains the rejection (`outcome:rejected`) and delivers nothing. Automatic notifications also retain a feedback document (`outcome:delivered`). Hindsight's consolidation can then synthesize observations and refresh preference mental models from this feedback.
 
-A decision on an approval is claimed in-process before any await and the status write is a conditional transition (`pending → executed/rejected/failed`), so concurrent approve/reject requests on the same suggestion deliver at most once; the second gets a 409 conflict (or `InvalidState` from the engine).
+A decision on an approval is claimed in-process before any await and the status write is a conditional transition (`pending → executed/rejected/failed`), so concurrent approve/reject requests on the same suggestion deliver at most once; the second gets a 409 conflict (or `InvalidState` from the engine). A failed delivery leaves the approval `failed` and the attempt in the outbox; the daemon retries it with backoff and `mimir retry <approval-id>` retries it immediately (`failed → executed`).
 
 ## Learning loop (`mimir-agency::learning`)
 
@@ -85,13 +85,24 @@ Feedback documents give Hindsight's consolidation and preference mental models a
 
 ## Deliveries
 
-A rule's draft is delivered through the typed `DeliverAction` enum: `notify` (desktop notification), `email_draft`, `calendar_event`, and `home_assistant`. The engine renders the rule's optional `[deliver]` target at decision time (templates over the trigger vars plus `draft_title`/`draft_body`), so the concrete action — including a calendar event's resolved start/end and Home Assistant's rendered JSON — is stored on the approval and executed unchanged when approved. `suggest`-mode approvals are executed on approve; `notify`-mode rules execute immediately. Delivery goes through the `Deliverer` boundary (`NotifyOnly` wraps a notifier for tests; the daemon's `SystemDeliverer` dispatches to the real transports). Execution failures mark an approval `failed` (or a decision `failed` in `notify` mode) and never report success.
+A rule's draft is delivered through the typed `DeliverAction` enum: `notify` (desktop notification), `email_draft`, `calendar_event`, and `home_assistant`. The engine renders the rule's optional `[deliver]` target at decision time (templates over the trigger vars plus `draft_title`/`draft_body`), so the concrete action — including a calendar event's resolved start/end and Home Assistant's rendered JSON — is stored on the approval and executed unchanged when approved. `suggest`-mode approvals are executed on approve; `notify`-mode rules execute immediately. Delivery goes through the `Deliverer` boundary (`NotifyOnly` wraps a notifier for tests; the daemon's `SystemDeliverer` dispatches to the real transports). Every attempt is recorded in the delivery outbox before the transport is called: execution failures mark an approval `failed` (or a decision `failed` in `notify` mode), schedule a retry, and never report success.
 
 The daemon's `SystemDeliverer` (`mimir/src/delivery.rs`):
 - **email_draft** writes `<actions.drafts_dir or data_dir/drafts>/<timestamp>-<slug>-<id>.eml` with `To`/`Subject` headers (CR/LF stripped) and a plain-text body. Nothing is sent.
 - **home_assistant** `POST`s JSON to `{base_url}/api/services/{domain}/{service}` with a bearer token. The token comes from `actions.home_assistant.token_env` (if set) or `token`; the bearer token for CalDAV uses the same precedence.
 - **calendar_event** renders a single-`VEVENT` iCalendar document (RFC 5545 text escaping, UTC times) and `PUT`s it to `{actions.calendar.url}/{uid}.ics` with `If-None-Match: *`.
 - Secrets in `actions` config are redacted in `Debug` output; token/password values are read from environment variables when a `*_env` name is configured.
+
+## Delivery outbox (`mimir-agency::outbox`)
+
+Deliveries are persisted before they are attempted. `AgencyEngine` writes an `outbox` row (rule, trigger, title, body, concrete `DeliverAction`, optional `approval_id`, attempts, `next_attempt_at`, `last_error`) and then attempts the transport once:
+
+- On success the row becomes `delivered`; for an approval-linked delivery the approval transitions to `executed` and acceptance feedback is retained. For an autonomous delivery the delivered feedback document is retained.
+- On failure `attempts` is incremented, the truncated error is stored, and the next attempt is scheduled with exponential backoff — 60 s, 2 min, 4 min, 8 min, capped at 1 hour (`outbox::backoff`). After 5 failed attempts (`OUTBOX_MAX_ATTEMPTS`) the row becomes `failed` and is not retried automatically.
+- The daemon scheduler runs `AgencyEngine::retry_due_outbox` each tick (up to 20 due entries): pending rows with `next_attempt_at <= now` are attempted, approval-linked retries share the approval in-flight claim so they never race a manual decision, and a successful retry completes a `failed` approval and retains its feedback.
+- `mimir retry <approval-id>` calls `POST /retry/{id}` to attempt a failed approval immediately, bypassing the backoff; a `failed` (given-up) outbox row is reopened first. `mimir outbox` lists pending and failed entries, `/status` reports `outbox_pending` / `outbox_failed`, and `mimir doctor` fails its `outbox` check when any delivery gave up.
+
+Retries are at-least-once: if the transport failed after the remote side already accepted the call (a lost response), the retry may apply it twice. Email drafts are files, Home Assistant services are service calls, and CalDAV PUTs use a fresh UID per attempt.
 
 ## Operational ledger (`mimir-agency::ledger`)
 
@@ -104,13 +115,14 @@ A small SQLite database at `<data_dir>/ledger.sqlite` (WAL). It stores only what
 | `triggers` | Deduped trigger inbox (`dedupe_key` unique) + processed marker. Payload stored as JSON. |
 | `decisions` | Audit: trigger, rule, version, score, outcome, reason, evidence JSON, context-block JSON. |
 | `approvals` | Inbox: title, body, status, deliver action JSON, evidence JSON, timestamps. |
+| `outbox` | Persisted delivery attempts: rule/trigger/title/body, deliver action JSON, optional `approval_id`, status (`pending` / `delivered` / `failed`), `attempts`, `next_attempt_at`, `last_error`, timestamps. |
 | `rule_state` | Per-rule `last_fired_at` and `fire_count` (cooldowns). |
 | `webhook_events` | Hindsight webhook `event_id` dedupe. |
 | `kv` | Cursors (the per-account CalDAV `sync-token`). |
 
 Timestamps are stored as RFC 3339 text. All queries are parameterised; the schema is applied idempotently at open, and `Ledger::open` runs small column migrations (e.g. adding `events.href`, `events.timezone`, `events.exdates_json`, `events.overrides_json`) for ledgers created by earlier versions.
 
-Retention: the daemon runs `Ledger::prune` at startup and then hourly (`RetentionPolicy::default()`): processed triggers older than 30 days, webhook dedupe rows older than 30 days, decisions older than 180 days, and done/cancelled reminders older than 180 days are deleted. Pending triggers, events, open reminders, approvals, rule state and cursors are never pruned. Pruning old dedupe rows is safe because calendar occurrences and timer slots are far in the past by then and Hindsight does not redeliver day-old webhooks.
+Retention: the daemon runs `Ledger::prune` at startup and then hourly (`RetentionPolicy::default()`): processed triggers older than 30 days, webhook dedupe rows older than 30 days, decisions older than 180 days, done/cancelled reminders older than 180 days, and finished (delivered or failed) outbox entries older than 180 days are deleted. Pending triggers, events, open reminders, pending outbox entries, approvals, rule state and cursors are never pruned. Pruning old dedupe rows is safe because calendar occurrences and timer slots are far in the past by then and Hindsight does not redeliver day-old webhooks.
 
 ## Scheduler
 
@@ -120,7 +132,7 @@ Recurring events are expanded at scheduling time rather than stored per occurren
 
 The same tick evaluates due internal reminders (`due_reminder_triggers`, capped at 50 per tick): pending reminders with `due_at <= now`, but only while at least one enabled `reminder_due` rule exists so a due reminder is never consumed silently. Each becomes a `reminder_due` trigger submitted through the engine and marked fired (conditionally on its due time). Reminders are managed by the CLI (`mimir reminders`) or the typed `create_reminder` tool; their bounds (title ≤ 200 characters, notes ≤ 2000, due time no more than an hour in the past or five years ahead) are validated when the reminder is built.
 
-The same tick evaluates the active timer rules (`mimir-agency::schedule` + `due_timer_triggers`) with the clock's local offset. Schedules are parsed deterministically in Rust: a wall-clock time on selected weekdays (`08:00`, `weekdays 08:00`, `mon,thu 18:30`) or a UTC-aligned interval (`every 6h`). Wall-clock slots are due only within a 10-minute grace window (`CLOCK_GRACE_SECS`), so a missed time is skipped rather than fired late; interval slots are due for the whole slot. Each due rule yields a `timer` trigger whose dedupe key is `timer:<rule-name>:<slot unix seconds>`, submitted through the engine like any other trigger. Because the scheduler reads the engine's current rule snapshot each tick, `mimir reload` applies schedule edits without a restart.
+The same tick evaluates the active timer rules (`mimir-agency::schedule` + `due_timer_triggers`) with the clock's local offset. Schedules are parsed deterministically in Rust: a wall-clock time on selected weekdays (`08:00`, `weekdays 08:00`, `mon,thu 18:30`) or a UTC-aligned interval (`every 6h`). Wall-clock slots are due only within a 10-minute grace window (`CLOCK_GRACE_SECS`), so a missed time is skipped rather than fired late; interval slots are due for the whole slot. Each due rule yields a `timer` trigger whose dedupe key is `timer:<rule-name>:<slot unix seconds>`, submitted through the engine like any other trigger. Because the scheduler reads the engine's current rule snapshot each tick, `mimir reload` applies schedule edits without a restart. The tick also runs the due delivery-outbox retries (`retry_due_outbox`, up to 20 per tick).
 
 ## Hindsight webhook receiver
 
@@ -139,10 +151,11 @@ Loopback HTTP on `daemon.listen` (default `127.0.0.1:7777`), no auth beyond loop
 
 | Route | Purpose |
 |---|---|
-| `GET /status` | Version, bank, rules count, pending approvals. |
+| `GET /status` | Version, bank, rules count, pending approvals, outbox pending/failed counts. |
 | `POST /shutdown` | Graceful shutdown (also Ctrl-C / SIGTERM). |
 | `GET /inbox` | Pending approvals (`?all=true&limit=N` for history). |
 | `POST /approve/{id}` · `POST /reject/{id}` | Decide a suggestion. 404 unknown, 409 not pending or already being decided. |
+| `POST /retry/{id}` | Retry a failed approval's delivery immediately. 404 unknown, 409 not failed (or already being decided), 502 transport failure. |
 | `POST /ingest/calendar` | Body `{events, deleted}`. Retain each non-cancelled event's document, then upsert the typed record; a cancelled event tombstones the stored record and deletes its memory document; each `deleted` entry (`{account, href}`) does the same for a server-reported deletion. Memory is changed first, so a Hindsight outage leaves the record in place for a retry. Response: `{stored, cancelled, deleted}`. |
 | `GET /events` | Stored calendar events. |
 | `GET /decisions?limit=N` | Audit log with evidence. |
@@ -175,6 +188,6 @@ The CLI `run`/`chat` path uses the full registry and prepends a preference-menta
 - Recurrence expansion covers the documented RRULE subset; unsupported parts fall back to the single master occurrence rather than approximating. A recurring series' Hindsight document is retained once for the series; individual occurrences are not separately retained.
 - Hindsight `recall` latency is dominated by its local cross-encoder reranker (measured 14–33 s at `mid` on this machine, roughly proportional to the candidate count); Mimir defaults recall to `low` and bounds every harness run by `agent.max_seconds`, while the preference mental model gives the harness a cheap standing-context path.
 - Calendar ingestion is an `.ics` import plus `mimir calendar sync` (CalDAV sync-collection with a stored cursor; server-reported deletions and cancelled VEVENTs tombstone the record and its memory document).
-- Deliveries are notifications, email draft files, Home Assistant service calls, and CalDAV event creation; email is drafted to disk, not sent, and Home Assistant/CalDAV calls are single-shot with no retry queue.
+- Deliveries are notifications, email draft files, Home Assistant service calls, and CalDAV event creation; email is drafted to disk, not sent. Failed deliveries are retried by the outbox with exponential backoff (at-least-once semantics), and failed approvals can be retried immediately with `mimir retry`.
 - Memory curation is currently document writes/replacements plus explicit deletion (`mimir memory forget`, opt-in `memory_forget`); structured remember/update/forget proposals with provenance and the email connector are the next slices in `docs/roadmap.md`.
 - Reminders are Mimir-owned ledger items delivered through a rule (`reminder_due`, usually the autonomous notify rule from `mimir init`) rather than a hard-coded notification path; they are not synced to CalDAV and do not recur.

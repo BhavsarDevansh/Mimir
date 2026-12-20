@@ -10,7 +10,7 @@ Every command accepts `--config <path>` to override the config file.
 | `mimir start` | Spawn `mimir daemon` detached with output appended to `<data_dir>/mimir.log`, wait until `/status` answers. |
 | `mimir daemon` | Run the daemon in the foreground (used by `start`, launchd, systemd, tests). |
 | `mimir stop` | Ask the daemon to shut down (`POST /shutdown`) and wait for it to exit. |
-| `mimir status [--json]` | Show daemon health, version, bank, rule count, pending approvals. |
+| `mimir status [--json]` | Show daemon health, version, bank, rule count, pending approvals, and outbox pending/failed counts. |
 
 ## Harness (reactive)
 
@@ -26,8 +26,10 @@ Both work without the daemon; they need only the config and Hindsight.
 | Command | Description |
 |---|---|
 | `mimir inbox [--all] [--limit N] [--json]` | Pending suggestions (or history with `--all`); each shows its delivery target (`deliver=notify`, `email_draft`, `home_assistant`, or `calendar_event`). |
-| `mimir approve APPROVAL_ID [--json]` | Execute the suggestion's delivery (notification, email draft, Home Assistant call, or calendar event), mark it executed, retain acceptance feedback. |
+| `mimir approve APPROVAL_ID [--json]` | Execute the suggestion's delivery (notification, email draft, Home Assistant call, or calendar event), mark it executed, retain acceptance feedback. If the transport fails, exits non-zero, marks the approval failed, and leaves a pending outbox entry scheduled for retry. |
 | `mimir reject APPROVAL_ID [--json]` | Mark it rejected and retain rejection feedback. |
+| `mimir retry APPROVAL_ID [--json]` | Retry a failed approval's delivery immediately (bypassing the outbox backoff); on success the approval becomes executed and acceptance feedback is retained. 404 unknown, 409 not failed. |
+| `mimir outbox [--all] [--limit N] [--json]` | List pending-retry and failed deliveries (with `--all`, delivered ones too): status, attempts, next attempt time, rule, last error, and linked approval id. |
 
 ## Rules
 
@@ -68,7 +70,7 @@ When a reminder is due the scheduler emits a `reminder.due` trigger and marks th
 | `mimir hooks register [--url url] [--secret s] [--event type]… [--json]` | Register Mimir's webhook receiver on the Hindsight bank (`--url` defaults to `http://<daemon.listen>/hooks/hindsight`; the secret defaults to `daemon.webhook_secret`, which `mimir init` now generates). |
 | `mimir hooks list [--json]` | List the bank's registered webhooks. |
 | `mimir hooks remove <id>` | Delete a webhook from the bank. |
-| `mimir doctor [--json]` | Check config, rules, Hindsight `/health`, LLM config, and daemon status. Exits non-zero if a critical check fails. |
+| `mimir doctor [--json]` | Check config, rules, Hindsight `/health`, LLM config, daemon status, and the delivery outbox (fails when any delivery gave up after retries). Exits non-zero if a check fails. |
 | `mimir reload [--json]` | Re-read the rules directory in the running daemon without restarting (`POST /reload`; SIGHUP does the same). |
 
 ## Calendar and audit

@@ -23,6 +23,10 @@ use crate::error::AgencyError;
 use crate::feedback::{approval_feedback_doc, delivered_feedback_doc};
 use crate::learning::{self, Adjustment, RuleSignals, STREAK_LOOKBACK};
 use crate::ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger};
+use crate::outbox::{
+    OUTBOX_MAX_ATTEMPTS, OutboxAttempt, OutboxEntry, OutboxReport, OutboxStatus, backoff,
+    truncate_error,
+};
 use crate::policy::{self, PolicyDecision};
 use crate::rule::{
     PolicyMode, Rule, RuleAction, RuleDeliver, RuleSet, parse_duration, parse_offset_duration,
@@ -503,8 +507,23 @@ impl AgencyEngine {
                                 && (self.allow_autonomous_side_effects || !consequential);
                             if autonomous {
                                 let kind = deliver.kind();
-                                match self.deliverer.deliver(&deliver).await {
-                                    Ok(()) => {
+                                let entry = self
+                                    .queue_outbox(
+                                        None,
+                                        &rule.name,
+                                        &trigger.id,
+                                        &title,
+                                        &body,
+                                        &deliver,
+                                        now,
+                                    )
+                                    .await?;
+                                // The cooldown starts once the delivery is queued
+                                // so a failed attempt's retry does not race a
+                                // duplicate trigger for the same opportunity.
+                                self.ledger.touch_rule_fired(&rule.name, now).await?;
+                                match self.attempt_outbox(&entry, now).await? {
+                                    OutboxAttempt::Delivered => {
                                         let doc = delivered_feedback_doc(
                                             &rule.name,
                                             &trigger.id,
@@ -516,12 +535,23 @@ impl AgencyEngine {
                                         if let Err(e) = self.memory.retain(doc).await {
                                             warn!(error = %e, "failed to retain delivery feedback");
                                         }
-                                        self.ledger.touch_rule_fired(&rule.name, now).await?;
                                         DecisionOutcome::Notified { title }
                                     }
-                                    Err(e) => DecisionOutcome::Failed {
-                                        reason: e.to_string(),
-                                    },
+                                    OutboxAttempt::Failed {
+                                        error,
+                                        retry_scheduled_for,
+                                    } => {
+                                        let reason = match retry_scheduled_for {
+                                            Some(next) => format!(
+                                                "{error}; retry scheduled for {}",
+                                                next.to_rfc3339()
+                                            ),
+                                            None => format!(
+                                                "{error}; gave up after {OUTBOX_MAX_ATTEMPTS} attempts"
+                                            ),
+                                        };
+                                        DecisionOutcome::Failed { reason }
+                                    }
                                 }
                             } else {
                                 let reason = if wants_autonomous && consequential {
@@ -689,6 +719,227 @@ impl AgencyEngine {
         self.ledger.pending_approvals().await
     }
 
+    /// Persist a delivery attempt in the outbox before calling the transport.
+    #[allow(clippy::too_many_arguments)]
+    async fn queue_outbox(
+        &self,
+        approval_id: Option<&str>,
+        rule_name: &str,
+        trigger_id: &str,
+        title: &str,
+        body: &str,
+        deliver: &DeliverAction,
+        now: DateTime<Utc>,
+    ) -> Result<OutboxEntry, AgencyError> {
+        let entry = OutboxEntry::new(
+            approval_id,
+            rule_name,
+            trigger_id,
+            title,
+            body,
+            deliver,
+            now,
+        );
+        self.ledger.create_outbox_entry(&entry).await?;
+        Ok(entry)
+    }
+
+    /// Attempt one outbox delivery, recording success or scheduling a retry
+    /// with exponential backoff (or giving up after `OUTBOX_MAX_ATTEMPTS`).
+    async fn attempt_outbox(
+        &self,
+        entry: &OutboxEntry,
+        now: DateTime<Utc>,
+    ) -> Result<OutboxAttempt, AgencyError> {
+        match self.deliverer.deliver(&entry.deliver).await {
+            Ok(()) => {
+                self.ledger.mark_outbox_delivered(&entry.id, now).await?;
+                Ok(OutboxAttempt::Delivered)
+            }
+            Err(e) => {
+                let error = truncate_error(&e.to_string());
+                let attempts = entry.attempts.saturating_add(1);
+                if attempts >= OUTBOX_MAX_ATTEMPTS {
+                    self.ledger
+                        .mark_outbox_failed(&entry.id, attempts, &error, now)
+                        .await?;
+                    Ok(OutboxAttempt::Failed {
+                        error,
+                        retry_scheduled_for: None,
+                    })
+                } else {
+                    let next = now + backoff(attempts);
+                    self.ledger
+                        .schedule_outbox_retry(&entry.id, attempts, next, &error, now)
+                        .await?;
+                    Ok(OutboxAttempt::Failed {
+                        error,
+                        retry_scheduled_for: Some(next),
+                    })
+                }
+            }
+        }
+    }
+
+    /// Retry a failed approval's delivery immediately, bypassing the outbox
+    /// backoff. On success the approval becomes `executed` and acceptance
+    /// feedback is retained.
+    pub async fn retry_approval(&self, approval_id: &str) -> Result<Approval, AgencyError> {
+        let _claim = self.claim_approval(approval_id)?;
+        let Some(mut approval) = self.ledger.approval(approval_id).await? else {
+            return Err(AgencyError::NotFound(format!("approval `{approval_id}`")));
+        };
+        if approval.status != ApprovalStatus::Failed {
+            return Err(AgencyError::InvalidState(format!(
+                "approval `{approval_id}` is {} (only failed deliveries can be retried)",
+                approval.status.as_str()
+            )));
+        }
+        let now = self.clock.now();
+        let entry = match self.ledger.outbox_by_approval(approval_id).await? {
+            Some(entry) => {
+                if entry.status != OutboxStatus::Pending {
+                    self.ledger.reopen_outbox(&entry.id, now).await?;
+                }
+                entry
+            }
+            None => {
+                self.queue_outbox(
+                    Some(approval_id),
+                    &approval.rule_name,
+                    &approval.trigger_id,
+                    &approval.title,
+                    &approval.body,
+                    &approval.deliver,
+                    now,
+                )
+                .await?
+            }
+        };
+        match self.attempt_outbox(&entry, now).await? {
+            OutboxAttempt::Delivered => {}
+            OutboxAttempt::Failed { error, .. } => {
+                return Err(AgencyError::Delivery(strip_delivery_prefix(&error)));
+            }
+        }
+        if !self
+            .ledger
+            .transition_approval(
+                approval_id,
+                ApprovalStatus::Failed,
+                ApprovalStatus::Executed,
+                Some(now),
+            )
+            .await?
+        {
+            return Err(AgencyError::InvalidState(format!(
+                "approval `{approval_id}` changed state while being retried"
+            )));
+        }
+        let doc = approval_feedback_doc(&approval, true, now);
+        if let Err(e) = self.memory.retain(doc).await {
+            warn!(error = %e, "failed to retain approval feedback");
+        }
+        approval.status = ApprovalStatus::Executed;
+        approval.decided_at = Some(now);
+        Ok(approval)
+    }
+
+    /// Run the due outbox retries (called from the daemon scheduler tick).
+    pub async fn retry_due_outbox(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<OutboxReport, AgencyError> {
+        let due = self.ledger.due_outbox(now, limit).await?;
+        let mut report = OutboxReport::default();
+        for entry in due {
+            // Approval-linked retries share the in-flight claim with manual
+            // approve/reject/retry so a delivery is never attempted twice.
+            let _claim = match &entry.approval_id {
+                Some(approval_id) => match self.claim_approval(approval_id) {
+                    Ok(claim) => Some(claim),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            report.attempted += 1;
+            match self.attempt_outbox(&entry, now).await? {
+                OutboxAttempt::Delivered => {
+                    report.delivered += 1;
+                    let mut approval_completed = false;
+                    if let Some(approval_id) = &entry.approval_id {
+                        if let Some(mut approval) = self.ledger.approval(approval_id).await? {
+                            // Normally `failed`; a crash between queueing the
+                            // outbox row and marking the approval failed leaves
+                            // it `pending` even though the user approved it.
+                            let from = match approval.status {
+                                ApprovalStatus::Failed => Some(ApprovalStatus::Failed),
+                                ApprovalStatus::Pending => Some(ApprovalStatus::Pending),
+                                _ => None,
+                            };
+                            let transitioned = match from {
+                                Some(from) => {
+                                    self.ledger
+                                        .transition_approval(
+                                            approval_id,
+                                            from,
+                                            ApprovalStatus::Executed,
+                                            Some(now),
+                                        )
+                                        .await?
+                                }
+                                None => false,
+                            };
+                            if transitioned {
+                                let doc = approval_feedback_doc(&approval, true, now);
+                                if let Err(e) = self.memory.retain(doc).await {
+                                    warn!(error = %e, "failed to retain approval feedback");
+                                }
+                                approval.status = ApprovalStatus::Executed;
+                                approval.decided_at = Some(now);
+                                approval_completed = true;
+                            }
+                        }
+                    }
+                    if !approval_completed && entry.approval_id.is_none() {
+                        let doc = delivered_feedback_doc(
+                            &entry.rule_name,
+                            &entry.trigger_id,
+                            entry.deliver.kind(),
+                            &entry.title,
+                            &entry.body,
+                            now,
+                        );
+                        if let Err(e) = self.memory.retain(doc).await {
+                            warn!(error = %e, "failed to retain delivery feedback");
+                        }
+                    }
+                    info!(
+                        outbox_id = %entry.id,
+                        rule = %entry.rule_name,
+                        approval_id = ?entry.approval_id,
+                        "outbox delivery succeeded on retry"
+                    );
+                }
+                OutboxAttempt::Failed {
+                    error,
+                    retry_scheduled_for,
+                } => {
+                    report.failed += 1;
+                    warn!(
+                        outbox_id = %entry.id,
+                        rule = %entry.rule_name,
+                        error = %error,
+                        retry_at = ?retry_scheduled_for,
+                        "outbox delivery retry failed"
+                    );
+                }
+            }
+        }
+        Ok(report)
+    }
+
     /// Claim an approval for a decision, so a concurrent approve/reject cannot
     /// act on the same pending suggestion twice.
     fn claim_approval(&self, approval_id: &str) -> Result<ApprovalClaim<'_>, AgencyError> {
@@ -721,7 +972,22 @@ impl AgencyEngine {
             )));
         }
         let now = self.clock.now();
-        if let Err(e) = self.deliverer.deliver(&approval.deliver).await {
+        let entry = self
+            .queue_outbox(
+                Some(approval_id),
+                &approval.rule_name,
+                &approval.trigger_id,
+                &approval.title,
+                &approval.body,
+                &approval.deliver,
+                now,
+            )
+            .await?;
+        if let OutboxAttempt::Failed {
+            error,
+            retry_scheduled_for,
+        } = self.attempt_outbox(&entry, now).await?
+        {
             let _ = self
                 .ledger
                 .transition_approval(
@@ -731,7 +997,11 @@ impl AgencyEngine {
                     Some(now),
                 )
                 .await;
-            return Err(e);
+            let detail = match retry_scheduled_for {
+                Some(next) => format!("{error}; retry scheduled for {}", next.to_rfc3339()),
+                None => error,
+            };
+            return Err(AgencyError::Delivery(strip_delivery_prefix(&detail)));
         }
         if !self
             .ledger
@@ -825,6 +1095,14 @@ fn effective_rule(rule: &Rule, adjustment: &Adjustment) -> Rule {
 /// `; note` appended to a `managed` reason when learning adjusted policy.
 fn learning_suffix(note: Option<&str>) -> String {
     note.map(|note| format!("; {note}")).unwrap_or_default()
+}
+
+/// Avoid a doubled `delivery failed:` prefix when re-wrapping an outbox error.
+fn strip_delivery_prefix(message: &str) -> String {
+    message
+        .strip_prefix("delivery failed: ")
+        .unwrap_or(message)
+        .to_string()
 }
 
 fn build_delivery(
@@ -1987,6 +2265,273 @@ body = "{{reminder_notes}} (source {{reminder_source}})"
         assert!(
             fx.agent.requests().is_empty(),
             "a notify rule must not run the agent"
+        );
+    }
+
+    struct FlakyDeliverer {
+        fail: std::sync::atomic::AtomicBool,
+        delivered: Mutex<Vec<DeliverAction>>,
+    }
+
+    impl FlakyDeliverer {
+        fn new(fail: bool) -> Self {
+            Self {
+                fail: std::sync::atomic::AtomicBool::new(fail),
+                delivered: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn delivered(&self) -> Vec<DeliverAction> {
+            self.delivered.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Deliverer for FlakyDeliverer {
+        async fn deliver(&self, action: &DeliverAction) -> Result<(), AgencyError> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(AgencyError::Delivery("transport down".into()));
+            }
+            self.delivered.lock().unwrap().push(action.clone());
+            Ok(())
+        }
+    }
+
+    fn outbox_engine(
+        rule: &str,
+        deliverer: Arc<FlakyDeliverer>,
+        memory: Arc<FakeMemory>,
+        ledger: Ledger,
+        agent: FakeAgent,
+    ) -> AgencyEngine {
+        let rules = RuleSet::new(vec![RuleSet::parse_rule(rule).unwrap()]).unwrap();
+        AgencyEngine::new(
+            memory,
+            ledger,
+            rules,
+            Arc::new(agent),
+            deliverer,
+            Arc::new(FixedClock::utc(now())),
+        )
+    }
+
+    #[tokio::test]
+    async fn autonomous_failed_delivery_is_queued_and_retried() {
+        let rule = r#"
+name = "flight.auto"
+cooldown = "1h"
+[trigger]
+kind = "event_upcoming"
+within = "24h"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Flight: {{title}}"
+body = "{{time}}"
+"#;
+        let memory = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let deliverer = Arc::new(FlakyDeliverer::new(true));
+        let engine = outbox_engine(
+            rule,
+            deliverer.clone(),
+            memory.clone(),
+            ledger.clone(),
+            FakeAgent::new("unused"),
+        );
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "failed");
+        assert!(
+            records[0].reason.contains("retry scheduled for"),
+            "{}",
+            records[0].reason
+        );
+        let entries = ledger.outbox_entries(false, 10).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].attempts, 1);
+        assert!(entries[0].approval_id.is_none());
+        let next = entries[0].next_attempt_at;
+        assert_eq!(next, now() + chrono::Duration::seconds(60));
+
+        // Not due yet: nothing attempted.
+        let report = engine.retry_due_outbox(now(), 10).await.unwrap();
+        assert_eq!(report, OutboxReport::default());
+
+        // Due with a healthy transport: delivered and feedback retained.
+        deliverer.set_fail(false);
+        let report = engine.retry_due_outbox(next, 10).await.unwrap();
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.delivered, 1);
+        assert_eq!(report.failed, 0);
+        let entry = ledger.outbox_entry(&entries[0].id).await.unwrap().unwrap();
+        assert_eq!(entry.status, OutboxStatus::Delivered);
+        assert_eq!(entry.attempts, 2);
+        assert_eq!(deliverer.delivered().len(), 1);
+        assert!(
+            memory
+                .document_ids()
+                .iter()
+                .any(|id| id.starts_with("mimir:feedback:")),
+            "delivery feedback should be retained on retry success"
+        );
+        // Already delivered: no further retries.
+        assert_eq!(
+            engine
+                .retry_due_outbox(next + chrono::Duration::hours(1), 10)
+                .await
+                .unwrap(),
+            OutboxReport::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_approval_can_be_retried_manually() {
+        let memory = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let deliverer = Arc::new(FlakyDeliverer::new(true));
+        let engine = outbox_engine(
+            FLIGHT_RULE,
+            deliverer.clone(),
+            memory.clone(),
+            ledger.clone(),
+            FakeAgent::new("Bring a raincoat."),
+        );
+        let trigger = flight_trigger(5);
+        engine.process_trigger(&trigger).await.unwrap();
+        let approval = engine.pending_approvals().await.unwrap().remove(0);
+
+        let err = engine.approve(&approval.id).await.unwrap_err();
+        assert!(matches!(err, AgencyError::Delivery(_)), "{err}");
+        assert_eq!(
+            ledger.approval(&approval.id).await.unwrap().unwrap().status,
+            ApprovalStatus::Failed
+        );
+        let entry = ledger
+            .outbox_by_approval(&approval.id)
+            .await
+            .unwrap()
+            .expect("approved delivery should be in the outbox");
+        assert_eq!(entry.status, OutboxStatus::Pending);
+        assert_eq!(entry.attempts, 1);
+
+        // Manual retry with a healthy transport: delivered, approval executed.
+        deliverer.set_fail(false);
+        let retried = engine.retry_approval(&approval.id).await.unwrap();
+        assert_eq!(retried.status, ApprovalStatus::Executed);
+        assert_eq!(deliverer.delivered(), vec![approval.deliver.clone()]);
+        let entry = ledger.outbox_entry(&entry.id).await.unwrap().unwrap();
+        assert_eq!(entry.status, OutboxStatus::Delivered);
+        assert_eq!(entry.attempts, 2);
+        assert!(
+            memory
+                .document_ids()
+                .iter()
+                .any(|id| id == &format!("mimir:feedback:{}", approval.id))
+        );
+
+        // A non-failed approval is not retryable.
+        let err = engine.retry_approval(&approval.id).await.unwrap_err();
+        assert!(matches!(err, AgencyError::InvalidState(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn daemon_retry_completes_a_failed_approval_delivery() {
+        let memory = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let deliverer = Arc::new(FlakyDeliverer::new(true));
+        let engine = outbox_engine(
+            FLIGHT_RULE,
+            deliverer.clone(),
+            memory,
+            ledger.clone(),
+            FakeAgent::new("Bring a raincoat."),
+        );
+        let trigger = flight_trigger(5);
+        engine.process_trigger(&trigger).await.unwrap();
+        let approval = engine.pending_approvals().await.unwrap().remove(0);
+        engine.approve(&approval.id).await.unwrap_err();
+        let entry = ledger
+            .outbox_by_approval(&approval.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        deliverer.set_fail(false);
+        let report = engine
+            .retry_due_outbox(entry.next_attempt_at, 10)
+            .await
+            .unwrap();
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.delivered, 1);
+        assert_eq!(
+            ledger.approval(&approval.id).await.unwrap().unwrap().status,
+            ApprovalStatus::Executed
+        );
+        assert_eq!(deliverer.delivered().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn outbox_gives_up_after_max_attempts() {
+        let rule = r#"
+name = "flight.auto"
+[trigger]
+kind = "event_upcoming"
+within = "24h"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Flight: {{title}}"
+body = "{{time}}"
+"#;
+        let memory = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let deliverer = Arc::new(FlakyDeliverer::new(true));
+        let engine = outbox_engine(
+            rule,
+            deliverer,
+            memory,
+            ledger.clone(),
+            FakeAgent::new("unused"),
+        );
+        let trigger = flight_trigger(5);
+        engine.process_trigger(&trigger).await.unwrap();
+        let id = ledger.outbox_entries(false, 10).await.unwrap()[0]
+            .id
+            .clone();
+
+        // Four retries fail with doubling backoff; the fifth attempt gives up.
+        let mut at = now();
+        for expected_attempts in 2..=OUTBOX_MAX_ATTEMPTS {
+            let entry = ledger.outbox_entry(&id).await.unwrap().unwrap();
+            assert_eq!(entry.status, OutboxStatus::Pending);
+            let next = entry.next_attempt_at;
+            let report = engine.retry_due_outbox(next, 10).await.unwrap();
+            assert_eq!(report.failed, 1, "attempt {expected_attempts}");
+            let after = ledger.outbox_entry(&id).await.unwrap().unwrap();
+            assert_eq!(after.attempts, expected_attempts);
+            if expected_attempts == OUTBOX_MAX_ATTEMPTS {
+                assert_eq!(after.status, OutboxStatus::Failed);
+            } else {
+                assert_eq!(after.status, OutboxStatus::Pending);
+                assert_eq!(after.next_attempt_at, next + backoff(expected_attempts));
+            }
+            at = next;
+        }
+        assert_eq!(
+            engine
+                .retry_due_outbox(at + chrono::Duration::days(1), 10)
+                .await
+                .unwrap(),
+            OutboxReport::default(),
+            "a failed entry is not retried automatically"
         );
     }
 }

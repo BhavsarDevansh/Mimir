@@ -20,6 +20,7 @@ use crate::actions::DeliverAction;
 use crate::context::ContextBlock;
 use crate::error::AgencyError;
 use crate::event::{CalendarEvent, EventKind};
+use crate::outbox::{OutboxEntry, OutboxStatus};
 use crate::reminder::{Reminder, ReminderStatus};
 use crate::trigger::{Trigger, TriggerKind, TriggerPayload};
 
@@ -141,6 +142,8 @@ pub struct RetentionPolicy {
     pub decisions: chrono::Duration,
     /// Done/cancelled reminders are removed after this age.
     pub closed_reminders: chrono::Duration,
+    /// Finished (delivered or failed) outbox entries are removed after this age.
+    pub outbox: chrono::Duration,
 }
 
 impl Default for RetentionPolicy {
@@ -150,6 +153,7 @@ impl Default for RetentionPolicy {
             webhook_events: chrono::Duration::days(30),
             decisions: chrono::Duration::days(180),
             closed_reminders: chrono::Duration::days(180),
+            outbox: chrono::Duration::days(180),
         }
     }
 }
@@ -165,6 +169,8 @@ pub struct Pruned {
     pub decisions: u64,
     /// Closed (done/cancelled) reminders deleted.
     pub reminders: u64,
+    /// Finished (delivered or failed) outbox entries deleted.
+    pub outbox: u64,
 }
 
 /// The operational ledger.
@@ -260,6 +266,21 @@ const SCHEMA: &[&str] = &[
         updated_at TEXT NOT NULL,
         fired_at TEXT,
         snooze_count INTEGER NOT NULL DEFAULT 0
+    )",
+    "CREATE TABLE IF NOT EXISTS outbox (
+        id TEXT PRIMARY KEY,
+        approval_id TEXT,
+        rule_name TEXT NOT NULL,
+        trigger_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        deliver_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT NOT NULL,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
     )",
 ];
 
@@ -920,6 +941,234 @@ impl Ledger {
     }
 
     // -----------------------------------------------------------------------
+    // Delivery outbox
+    // -----------------------------------------------------------------------
+
+    /// Store a new outbox entry.
+    pub async fn create_outbox_entry(&self, entry: &OutboxEntry) -> Result<(), AgencyError> {
+        let deliver = serde_json::to_string(&entry.deliver)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO outbox (id, approval_id, rule_name, trigger_id, title, body,
+                deliver_json, status, attempts, next_attempt_at, last_error, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&entry.id)
+        .bind(&entry.approval_id)
+        .bind(&entry.rule_name)
+        .bind(&entry.trigger_id)
+        .bind(&entry.title)
+        .bind(&entry.body)
+        .bind(deliver)
+        .bind(entry.status.as_str())
+        .bind(i64::from(entry.attempts))
+        .bind(fmt_ts(entry.next_attempt_at))
+        .bind(&entry.last_error)
+        .bind(fmt_ts(entry.created_at))
+        .bind(fmt_ts(entry.updated_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    fn row_to_outbox(row: &sqlx::sqlite::SqliteRow) -> Result<OutboxEntry, AgencyError> {
+        let status_raw: String = row.try_get("status")?;
+        let status = OutboxStatus::parse(&status_raw).ok_or_else(|| {
+            AgencyError::Ledger(format!("invalid stored outbox status `{status_raw}`"))
+        })?;
+        let deliver_raw: String = row.try_get("deliver_json")?;
+        let deliver = serde_json::from_str(&deliver_raw)
+            .map_err(|e| AgencyError::Ledger(format!("invalid stored outbox deliver: {e}")))?;
+        let attempts: i64 = row.try_get("attempts")?;
+        Ok(OutboxEntry {
+            id: row.try_get("id")?,
+            approval_id: row.try_get("approval_id")?,
+            rule_name: row.try_get("rule_name")?,
+            trigger_id: row.try_get("trigger_id")?,
+            title: row.try_get("title")?,
+            body: row.try_get("body")?,
+            deliver,
+            status,
+            attempts: u32::try_from(attempts).unwrap_or(0),
+            next_attempt_at: parse_ts(row.try_get("next_attempt_at")?)?,
+            last_error: row.try_get("last_error")?,
+            created_at: parse_ts(row.try_get("created_at")?)?,
+            updated_at: parse_ts(row.try_get("updated_at")?)?,
+        })
+    }
+
+    /// Fetch an outbox entry by id.
+    pub async fn outbox_entry(&self, id: &str) -> Result<Option<OutboxEntry>, AgencyError> {
+        let row = sqlx::query(
+            "SELECT id, approval_id, rule_name, trigger_id, title, body, deliver_json,
+                status, attempts, next_attempt_at, last_error, created_at, updated_at
+             FROM outbox WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(Self::row_to_outbox).transpose()
+    }
+
+    /// Latest outbox entry for an approval, if its delivery was ever queued.
+    pub async fn outbox_by_approval(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<OutboxEntry>, AgencyError> {
+        let row = sqlx::query(
+            "SELECT id, approval_id, rule_name, trigger_id, title, body, deliver_json,
+                status, attempts, next_attempt_at, last_error, created_at, updated_at
+             FROM outbox WHERE approval_id = ? ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(approval_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(Self::row_to_outbox).transpose()
+    }
+
+    /// List outbox entries, most recently updated first. By default pending
+    /// and failed entries; with `include_delivered`, delivered ones too.
+    pub async fn outbox_entries(
+        &self,
+        include_delivered: bool,
+        limit: u32,
+    ) -> Result<Vec<OutboxEntry>, AgencyError> {
+        let limit = i64::from(limit.clamp(1, 500));
+        let rows = if include_delivered {
+            sqlx::query(
+                "SELECT id, approval_id, rule_name, trigger_id, title, body, deliver_json,
+                    status, attempts, next_attempt_at, last_error, created_at, updated_at
+                 FROM outbox ORDER BY updated_at DESC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, approval_id, rule_name, trigger_id, title, body, deliver_json,
+                    status, attempts, next_attempt_at, last_error, created_at, updated_at
+                 FROM outbox WHERE status IN ('pending', 'failed')
+                 ORDER BY updated_at DESC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        rows.iter().map(Self::row_to_outbox).collect()
+    }
+
+    /// Pending outbox entries whose next attempt is due at or before `now`.
+    pub async fn due_outbox(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<OutboxEntry>, AgencyError> {
+        let limit = i64::from(limit.clamp(1, 500));
+        let rows = sqlx::query(
+            "SELECT id, approval_id, rule_name, trigger_id, title, body, deliver_json,
+                status, attempts, next_attempt_at, last_error, created_at, updated_at
+             FROM outbox WHERE status = 'pending' AND next_attempt_at <= ?
+             ORDER BY next_attempt_at ASC LIMIT ?",
+        )
+        .bind(fmt_ts(now))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::row_to_outbox).collect()
+    }
+
+    /// Mark a pending outbox entry delivered (counts the successful attempt).
+    pub async fn mark_outbox_delivered(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AgencyError> {
+        let result = sqlx::query(
+            "UPDATE outbox SET status = 'delivered', attempts = attempts + 1,
+                last_error = NULL, updated_at = ?
+             WHERE id = ? AND status = 'pending'",
+        )
+        .bind(fmt_ts(now))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Record a failed attempt and schedule the next retry.
+    pub async fn schedule_outbox_retry(
+        &self,
+        id: &str,
+        attempts: u32,
+        next_attempt_at: DateTime<Utc>,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AgencyError> {
+        let result = sqlx::query(
+            "UPDATE outbox SET attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ?
+             WHERE id = ? AND status = 'pending'",
+        )
+        .bind(i64::from(attempts))
+        .bind(fmt_ts(next_attempt_at))
+        .bind(error)
+        .bind(fmt_ts(now))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Mark a pending outbox entry failed after exhausting its attempts.
+    pub async fn mark_outbox_failed(
+        &self,
+        id: &str,
+        attempts: u32,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AgencyError> {
+        let result = sqlx::query(
+            "UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, updated_at = ?
+             WHERE id = ? AND status = 'pending'",
+        )
+        .bind(i64::from(attempts))
+        .bind(error)
+        .bind(fmt_ts(now))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Reset an outbox entry for an immediate manual attempt.
+    pub async fn reopen_outbox(&self, id: &str, now: DateTime<Utc>) -> Result<bool, AgencyError> {
+        let result = sqlx::query(
+            "UPDATE outbox SET status = 'pending', attempts = 0, next_attempt_at = ?,
+                last_error = NULL, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(fmt_ts(now))
+        .bind(fmt_ts(now))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Outbox entry counts by status.
+    pub async fn outbox_status_counts(&self) -> Result<BTreeMap<String, u32>, AgencyError> {
+        let rows = sqlx::query("SELECT status, COUNT(*) AS count FROM outbox GROUP BY status")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut counts = BTreeMap::new();
+        for row in &rows {
+            let status: String = row.try_get("status")?;
+            let count: i64 = row.try_get("count")?;
+            counts.insert(status, u32::try_from(count).unwrap_or(0));
+        }
+        Ok(counts)
+    }
+
+    // -----------------------------------------------------------------------
     // Learning signals (per-rule outcome history)
     // -----------------------------------------------------------------------
 
@@ -1270,11 +1519,19 @@ impl Ledger {
         .execute(&self.pool)
         .await?
         .rows_affected();
+        let outbox = sqlx::query(
+            "DELETE FROM outbox WHERE status IN ('delivered', 'failed') AND updated_at < ?",
+        )
+        .bind(fmt_ts(now - policy.outbox))
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
         Ok(Pruned {
             triggers,
             webhook_events,
             decisions,
             reminders,
+            outbox,
         })
     }
 }
@@ -1797,6 +2054,36 @@ mod tests {
             ledger.create_reminder(reminder).await.unwrap();
         }
 
+        // Old delivered outbox entry, old pending outbox entry, fresh delivered.
+        let mut old_outbox = OutboxEntry::new(
+            None,
+            "rule",
+            "trigger",
+            "Title",
+            "Body",
+            &DeliverAction::Notify {
+                title: "Title".into(),
+                body: "Body".into(),
+            },
+            at("2026-05-01T08:00:00Z"),
+        );
+        old_outbox.id = "outbox-old-delivered".into();
+        old_outbox.status = OutboxStatus::Delivered;
+        old_outbox.updated_at = at("2026-05-01T09:00:00Z");
+        let mut old_outbox_pending = OutboxEntry {
+            id: "outbox-old-pending".into(),
+            ..old_outbox.clone()
+        };
+        old_outbox_pending.status = OutboxStatus::Pending;
+        let mut fresh_outbox = OutboxEntry {
+            id: "outbox-fresh-delivered".into(),
+            ..old_outbox.clone()
+        };
+        fresh_outbox.updated_at = at("2026-12-18T09:00:00Z");
+        for entry in [&old_outbox, &old_outbox_pending, &fresh_outbox] {
+            ledger.create_outbox_entry(entry).await.unwrap();
+        }
+
         let pruned = ledger.prune(now, RetentionPolicy::default()).await.unwrap();
         assert_eq!(
             pruned,
@@ -1804,7 +2091,8 @@ mod tests {
                 triggers: 1,
                 webhook_events: 1,
                 decisions: 1,
-                reminders: 1
+                reminders: 1,
+                outbox: 1
             }
         );
         let reminder_ids: Vec<String> = ledger
@@ -1817,6 +2105,27 @@ mod tests {
         assert!(!reminder_ids.contains(&"rem-old-done".to_string()));
         assert!(reminder_ids.contains(&"rem-old-pending".to_string()));
         assert!(reminder_ids.contains(&"rem-fresh-done".to_string()));
+        assert!(
+            ledger
+                .outbox_entry("outbox-old-delivered")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ledger
+                .outbox_entry("outbox-old-pending")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            ledger
+                .outbox_entry("outbox-fresh-delivered")
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // Pending triggers survive; the fresh ones survive; old ones are gone.
         let pending = ledger.pending_triggers().await.unwrap();
@@ -2018,6 +2327,115 @@ mod tests {
             created_at: at("2026-12-19T12:00:00Z"),
             decided_at: decided.map(at),
         }
+    }
+
+    fn sample_outbox(id: &str, approval: Option<&str>, now: DateTime<Utc>) -> OutboxEntry {
+        let mut entry = OutboxEntry::new(
+            approval,
+            "flight.prep",
+            "trigger-1",
+            "Upcoming flight",
+            "Brief body",
+            &DeliverAction::Notify {
+                title: "Upcoming flight".into(),
+                body: "Brief body".into(),
+            },
+            now,
+        );
+        entry.id = id.into();
+        entry
+    }
+
+    #[tokio::test]
+    async fn outbox_lifecycle_round_trips_and_schedules_retries() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-20T12:00:00Z");
+        let entry = sample_outbox("ob-1", Some("approval-1"), now);
+        ledger.create_outbox_entry(&entry).await.unwrap();
+        assert_eq!(
+            ledger.outbox_entry("ob-1").await.unwrap(),
+            Some(entry.clone())
+        );
+        assert_eq!(
+            ledger.outbox_by_approval("approval-1").await.unwrap(),
+            Some(entry.clone())
+        );
+        assert_eq!(ledger.outbox_by_approval("missing").await.unwrap(), None);
+
+        // Due now; not due after a future next_attempt_at.
+        assert_eq!(ledger.due_outbox(now, 10).await.unwrap().len(), 1);
+        let retry_at = at("2026-12-20T12:01:00Z");
+        assert!(
+            ledger
+                .schedule_outbox_retry("ob-1", 1, retry_at, "connection refused", now)
+                .await
+                .unwrap()
+        );
+        let retried = ledger.outbox_entry("ob-1").await.unwrap().unwrap();
+        assert_eq!(retried.status, OutboxStatus::Pending);
+        assert_eq!(retried.attempts, 1);
+        assert_eq!(retried.next_attempt_at, retry_at);
+        assert_eq!(retried.last_error.as_deref(), Some("connection refused"));
+        assert!(ledger.due_outbox(now, 10).await.unwrap().is_empty());
+        assert_eq!(ledger.due_outbox(retry_at, 10).await.unwrap().len(), 1);
+
+        // Delivered counts the successful attempt and clears the error.
+        assert!(
+            ledger
+                .mark_outbox_delivered("ob-1", retry_at)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !ledger
+                .mark_outbox_delivered("ob-1", retry_at)
+                .await
+                .unwrap()
+        );
+        let delivered = ledger.outbox_entry("ob-1").await.unwrap().unwrap();
+        assert_eq!(delivered.status, OutboxStatus::Delivered);
+        assert_eq!(delivered.attempts, 2);
+        assert_eq!(delivered.last_error, None);
+        assert!(
+            ledger
+                .due_outbox(at("2027-01-01T00:00:00Z"), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A second entry fails after its attempts, is reopened, then succeeds.
+        let failing = sample_outbox("ob-2", None, now);
+        ledger.create_outbox_entry(&failing).await.unwrap();
+        assert!(
+            ledger
+                .mark_outbox_failed("ob-2", 5, "still down", now)
+                .await
+                .unwrap()
+        );
+        let failed = ledger.outbox_entry("ob-2").await.unwrap().unwrap();
+        assert_eq!(failed.status, OutboxStatus::Failed);
+        assert_eq!(failed.attempts, 5);
+        assert_eq!(failed.last_error.as_deref(), Some("still down"));
+        assert!(
+            !ledger
+                .schedule_outbox_retry("ob-2", 6, now, "ignored", now)
+                .await
+                .unwrap(),
+            "a failed entry is not rescheduled automatically"
+        );
+        assert!(ledger.reopen_outbox("ob-2", now).await.unwrap());
+        let reopened = ledger.outbox_entry("ob-2").await.unwrap().unwrap();
+        assert_eq!(reopened.status, OutboxStatus::Pending);
+        assert_eq!(reopened.attempts, 0);
+        assert_eq!(reopened.last_error, None);
+        assert!(ledger.mark_outbox_delivered("ob-2", now).await.unwrap());
+
+        // Default listing hides delivered entries; --all shows them.
+        assert!(ledger.outbox_entries(false, 10).await.unwrap().is_empty());
+        assert_eq!(ledger.outbox_entries(true, 10).await.unwrap().len(), 2);
+        let counts = ledger.outbox_status_counts().await.unwrap();
+        assert_eq!(counts.get("delivered"), Some(&2));
     }
 
     #[tokio::test]

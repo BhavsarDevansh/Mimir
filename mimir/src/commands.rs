@@ -233,6 +233,10 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         }
         Commands::Approve { id, json } => cmd_decide(config_arg.as_ref(), &id, true, json).await,
         Commands::Reject { id, json } => cmd_decide(config_arg.as_ref(), &id, false, json).await,
+        Commands::Retry { id, json } => cmd_retry(config_arg.as_ref(), &id, json).await,
+        Commands::Outbox { all, limit, json } => {
+            cmd_outbox(config_arg.as_ref(), all, limit, json).await
+        }
         Commands::Rules { command } => cmd_rules(config_arg.as_ref(), command).await,
         Commands::Memory { command } => cmd_memory(config_arg.as_ref(), command).await,
         Commands::Calendar { command } => cmd_calendar(config_arg.as_ref(), command).await,
@@ -432,6 +436,10 @@ async fn cmd_status(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
         );
         println!("  rules:             {}", status["rules"]);
         println!("  pending approvals: {}", status["pending_approvals"]);
+        println!(
+            "  outbox:            {} pending, {} failed",
+            status["outbox_pending"], status["outbox_failed"]
+        );
     }
     Ok(())
 }
@@ -614,6 +622,59 @@ async fn cmd_decide(
         println!("Approved and delivered: {}", approval.title);
     } else {
         println!("Rejected: {} (recorded as feedback)", approval.title);
+    }
+    Ok(())
+}
+
+async fn cmd_retry(config_arg: Option<&PathBuf>, id: &str, json: bool) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let client = client_from_config(&config)?;
+    let approval = client
+        .retry(id)
+        .await
+        .with_context(|| format!("retrying approval {id}"))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&approval)?);
+    } else {
+        println!("Retried and delivered: {}", approval.title);
+    }
+    Ok(())
+}
+
+async fn cmd_outbox(config_arg: Option<&PathBuf>, all: bool, limit: u32, json: bool) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let ledger = Ledger::open(&config.ledger_path())
+        .await
+        .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
+    let entries = ledger.outbox_entries(all, limit).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+    if entries.is_empty() {
+        if all {
+            println!("No deliveries recorded yet.");
+        } else {
+            println!("No deliveries waiting to be retried.");
+        }
+        return Ok(());
+    }
+    for entry in &entries {
+        println!(
+            "[{}] attempts={} {}  {}  rule={}  id={}",
+            entry.status.as_str(),
+            entry.attempts,
+            fmt_time(entry.next_attempt_at),
+            entry.title,
+            entry.rule_name,
+            entry.id
+        );
+        if let Some(approval_id) = &entry.approval_id {
+            println!("    approval: {approval_id}");
+        }
+        if let Some(error) = &entry.last_error {
+            println!("    last error: {error}");
+        }
     }
     Ok(())
 }
@@ -1558,6 +1619,29 @@ async fn cmd_doctor(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
                 )),
             },
             Err(e) => checks.push(("daemon".into(), false, e.to_string())),
+        }
+        let ledger_path = config.ledger_path();
+        if ledger_path.exists() {
+            match Ledger::open(&ledger_path).await {
+                Ok(ledger) => match ledger.outbox_status_counts().await {
+                    Ok(counts) => {
+                        let pending = counts.get("pending").copied().unwrap_or(0);
+                        let failed = counts.get("failed").copied().unwrap_or(0);
+                        let detail = if failed > 0 {
+                            format!(
+                                "{pending} pending, {failed} failed (see `mimir outbox`; retry failed approvals with `mimir retry <id>`)"
+                            )
+                        } else {
+                            format!("{pending} pending, 0 failed")
+                        };
+                        checks.push(("outbox".into(), failed == 0, detail));
+                    }
+                    Err(e) => checks.push(("outbox".into(), false, e.to_string())),
+                },
+                Err(e) => checks.push(("outbox".into(), false, e.to_string())),
+            }
+        } else {
+            checks.push(("outbox".into(), true, "no ledger yet".into()));
         }
     }
     if json {

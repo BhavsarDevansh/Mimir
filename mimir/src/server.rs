@@ -85,6 +85,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/inbox", get(inbox))
         .route("/approve/{id}", post(approve))
         .route("/reject/{id}", post(reject))
+        .route("/retry/{id}", post(retry))
         .route("/ingest/calendar", post(ingest_calendar))
         .route("/events", get(events))
         .route("/decisions", get(decisions))
@@ -96,6 +97,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
     let pending = state.engine.pending_approvals().await?.len();
+    let outbox = state.engine.ledger().outbox_status_counts().await?;
     Ok(Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
@@ -104,6 +106,8 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiEr
         "listen": state.config.daemon.listen,
         "rules": state.engine.rule_count(),
         "pending_approvals": pending,
+        "outbox_pending": outbox.get("pending").copied().unwrap_or(0),
+        "outbox_failed": outbox.get("failed").copied().unwrap_or(0),
     })))
 }
 
@@ -159,6 +163,15 @@ async fn reject(
 ) -> Result<Json<Value>, ApiError> {
     let approval = state.engine.reject(&id).await?;
     info!(approval_id = %id, "approval rejected");
+    Ok(Json(json!({ "approval": approval })))
+}
+
+async fn retry(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let approval = state.engine.retry_approval(&id).await?;
+    info!(approval_id = %id, "failed approval delivery retried");
     Ok(Json(json!({ "approval": approval })))
 }
 

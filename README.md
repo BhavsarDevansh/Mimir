@@ -42,7 +42,6 @@ The goal is a local daemon and CLI that remembers and acts — Hindsight owns me
 
 - **Memory curation** — structured remember/update/forget proposals from runs with provenance, plus superseding and forgetting policies alongside Hindsight's own extraction and consolidation.
 - **Email sense** — IMAP ingestion, an `email_received` trigger, and a typed `email_search` tool for deep dives (e.g. checking whether a visa was obtained).
-- **Delivery outbox and retry** — persisted attempts and backoff for email, Home Assistant and CalDAV deliveries.
 - **Structured LLM proposals** — validated typed proposals (e.g. reminders) routed through policy.
 
 ## Workspace

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use mimir_agency::outbox::MAX_OUTBOX_PER_TICK;
 use mimir_agency::{
     AgencyEngine, Clock, Deliverer, Ledger, Notifier, RetentionPolicy, RuleSet, SystemClock,
     SystemNotifier, Trigger, TriggerPayload, due_event_triggers, due_reminder_triggers,
@@ -243,6 +244,7 @@ async fn run_scheduler(
                         + pruned.webhook_events
                         + pruned.decisions
                         + pruned.reminders
+                        + pruned.outbox
                         > 0 =>
                 {
                     info!(
@@ -250,6 +252,7 @@ async fn run_scheduler(
                         webhook_events = pruned.webhook_events,
                         decisions = pruned.decisions,
                         reminders = pruned.reminders,
+                        outbox = pruned.outbox,
                         "pruned old ledger history"
                     );
                 }
@@ -327,6 +330,16 @@ async fn run_scheduler(
                 }
             }
             Err(e) => warn!(error = %e, "failed to load due reminders"),
+        }
+        match engine.retry_due_outbox(now, MAX_OUTBOX_PER_TICK).await {
+            Ok(report) if report.attempted > 0 => info!(
+                attempted = report.attempted,
+                delivered = report.delivered,
+                failed = report.failed,
+                "outbox retry pass"
+            ),
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "outbox retry pass failed"),
         }
         tokio::select! {
             _ = shutdown_rx.changed() => break,

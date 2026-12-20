@@ -34,6 +34,7 @@ pub mod event;
 pub mod feedback;
 pub mod learning;
 pub mod ledger;
+pub mod outbox;
 pub mod policy;
 pub mod reminder;
 pub mod rule;
@@ -56,6 +57,7 @@ pub use event::{
 };
 pub use learning::{Adjustment, RuleSignals};
 pub use ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger, Pruned, RetentionPolicy};
+pub use outbox::{OutboxAttempt, OutboxEntry, OutboxReport, OutboxStatus};
 pub use policy::{PolicyDecision, QuietHours};
 pub use reminder::{Reminder, ReminderStatus};
 pub use rule::{ContextSource, Rule, RuleDeliver, RuleSet, parse_duration};

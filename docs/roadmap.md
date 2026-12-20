@@ -12,9 +12,9 @@ Two principles guide what gets built:
 - **Memory:** Hindsight (`Memory` trait: retain / recall / reflect / mental model / delete). Documents use stable ids and namespaced tags; feedback documents close the approval loop. Mimir can write (`memory_remember`, event/feedback documents), replace (same document id), and forget (`mimir memory forget`, opt-in `memory_forget` tool).
 - **Senses:** calendar `.ics` import, CalDAV sync (incremental, deletions, cancellations), recurring events (bounded TZID-aware RRULE expansion with EXDATE/RECURRENCE-ID overrides), internal reminders (ledger-backed due times, snooze, provenance), timer rules, Hindsight webhooks.
 - **Agency:** TOML rules (`event_upcoming`, `timer`, `memory_changed`, `reminder_due`), evidence via Hindsight recall + mental models, deterministic context packs (`calendar_window`, `weather`), deterministic score, policy (`managed` / `autonomous` / `prohibited`, quiet hours, cooldowns, min score), learning loop (decision streaks stretch cooldowns and downgrade autonomy; `mimir rules stats`), bounded agent harness, concurrent worker.
-- **Hands:** notification, email draft file, Home Assistant service call, CalDAV event creation; consequential deliveries need approval unless `actions.allow_autonomous_side_effects` is enabled.
+- **Hands:** notification, email draft file, Home Assistant service call, CalDAV event creation; consequential deliveries need approval unless `actions.allow_autonomous_side_effects` is enabled. Every attempt is persisted in the delivery outbox with exponential-backoff retries, `mimir outbox`, and `mimir retry`.
 - **Tools:** typed Rust tools — `memory_recall`, `memory_reflect` (opt-in), `memory_remember`, `memory_forget` (opt-in), `get_current_time`, `get_weather`, `calendar_search`, `create_reminder` (both ledger-backed).
-- **Operations:** ledger migrations + pruning, `mimir rules test` dry-run, `mimir rules stats` learning view, `mimir init` with generated webhook secret, example rules, doctor/status/inbox/approvals.
+- **Operations:** ledger migrations + pruning, `mimir rules test` dry-run, `mimir rules stats` learning view, `mimir outbox` + `mimir retry` delivery reliability, `mimir init` with generated webhook secret, example rules, doctor/status/inbox/approvals.
 
 ## Senses roadmap
 
@@ -33,14 +33,14 @@ Two principles guide what gets built:
 4. **Internal reminders (done):** ledger-backed reminders with a `reminder_due` trigger, snooze/done/cancel, CLI `mimir reminders`, and the typed `create_reminder` tool — also the foundation for "remind me when tickets go on sale in 3 days" from an email.
 5. **Learning loop (done):** per-rule outcome counters (decisions by outcome, approvals by status), trailing acceptance/rejection streaks; a rejection streak of 3 stretches a non-zero cooldown 2× (capped at 7 days) and downgrades `autonomous` to `managed` at evaluation time with the reason audited; acceptance streaks hint promotion in `mimir rules stats`; Hindsight feedback documents continue to feed preference learning. Next: tune thresholds or learn from ignore/skip signals if the data warrants it.
 6. **Structured LLM proposals:** the model may return typed proposals (e.g. `create_reminder`, `search_email`) alongside its text; Rust validates and routes them through policy.
-7. **Delivery reliability:** persisted outbox with retry/backoff for email/Home Assistant/CalDAV, `mimir retry <approval-id>`, failures surfaced in status/doctor.
+7. **Delivery reliability (done):** persisted outbox with exponential-backoff retry for notifications, email drafts, Home Assistant and CalDAV deliveries (5 attempts, at-least-once); daemon retry pass each scheduler tick; `mimir outbox`; `mimir retry <approval-id>`; failures surfaced in `/status` and `mimir doctor`.
 
 ## Delivery order
 
 1. **Slice 1 (done):** policy rename to `autonomous` / `managed` / `prohibited` with consequential-delivery guardrails; context-pack framework (`calendar_window`, `weather`); typed `calendar_search` tool; memory write/forget basics (`mimir memory forget`, opt-in `memory_forget`).
 2. **Slice 2 (in progress):** internal reminders + `reminder_due` trigger + `create_reminder` + `mimir reminders` (done); structured memory proposals (remember/update/forget with provenance) and memory curation policy (next).
 3. **Slice 3:** IMAP email sense, `email_received` trigger and `email_search` tool.
-4. **Slice 4 (in progress):** learning loop (done); delivery outbox/retry (next).
+4. **Slice 4 (done):** learning loop and delivery outbox/retry.
 
 ## Deliberate limits
 

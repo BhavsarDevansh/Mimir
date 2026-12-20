@@ -1374,3 +1374,144 @@ body = "Reminder due {{reminder_due}} UTC. {{reminder_notes}}"
     let stop = run_mimir(&config, &["stop"]).await;
     assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_delivery_is_recorded_and_retried_from_the_outbox() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::Request;
+
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+
+    // Home Assistant: fail the first call, accept every later one.
+    let ha_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let ha_calls_for_mock = ha_calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/services/notify/phone"))
+        .respond_with(move |_req: &Request| {
+            if ha_calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(500).set_body_string("temporarily unavailable")
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!([{ "ok": true }]))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config_with(
+        &dir,
+        &server.uri(),
+        port,
+        &format!(
+            "[actions.home_assistant]\nbase_url = \"{}\"\ntoken = \"test-token\"",
+            server.uri()
+        ),
+    );
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    std::fs::write(
+        rules_dir.join("flight_ha.toml"),
+        r#"
+name = "flight.ha"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+within = "24h"
+[policy]
+mode = "managed"
+[action]
+type = "agent_run"
+goal = "Draft a short phone alert for {{title}}"
+max_turns = 2
+[deliver]
+type = "home_assistant"
+service = "notify.phone"
+data = { message = "{{draft_body}}" }
+"#,
+    )
+    .unwrap();
+    let ics = write_ics(&dir);
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+    let out = run_mimir(&config, &["calendar", "import", ics.to_str().unwrap()]).await;
+    assert!(out.status.success(), "import failed: {}", stderr(&out));
+
+    let mut approval_id = None;
+    for _ in 0..100 {
+        let out = run_mimir(&config, &["inbox", "--json"]).await;
+        if out.status.success() {
+            let value = json_output(&out).await;
+            if let Some(first) = value.as_array().and_then(|items| items.first()) {
+                approval_id = first["id"].as_str().map(str::to_string);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let approval_id = approval_id.expect("suggestion should reach the inbox");
+
+    // The first Home Assistant call fails: approve errors, the approval is
+    // marked failed, and the delivery waits in the outbox for retry.
+    let out = run_mimir(&config, &["approve", &approval_id]).await;
+    assert!(
+        !out.status.success(),
+        "approve should fail on transport error"
+    );
+    assert!(stderr(&out).contains("retry scheduled"), "{}", stderr(&out));
+    let out = run_mimir(&config, &["inbox", "--all", "--json"]).await;
+    let approvals = json_output(&out).await;
+    assert_eq!(approvals[0]["id"], approval_id.as_str());
+    assert_eq!(approvals[0]["status"], "failed");
+
+    let out = run_mimir(&config, &["outbox", "--json"]).await;
+    assert!(out.status.success(), "outbox failed: {}", stderr(&out));
+    let entries = json_output(&out).await;
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["status"], "pending");
+    assert_eq!(entries[0]["attempts"], 1);
+    assert_eq!(entries[0]["approval_id"], approval_id.as_str());
+    assert_eq!(entries[0]["rule_name"], "flight.ha");
+    assert!(
+        entries[0]["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Home Assistant") || e.contains("500")),
+        "unexpected last_error: {}",
+        entries[0]["last_error"]
+    );
+
+    let out = run_mimir(&config, &["status", "--json"]).await;
+    let status = json_output(&out).await;
+    assert_eq!(status["outbox_pending"], 1);
+    assert_eq!(status["outbox_failed"], 0);
+
+    // Manual retry bypasses the backoff and delivers now.
+    let out = run_mimir(&config, &["retry", &approval_id, "--json"]).await;
+    assert!(out.status.success(), "retry failed: {}", stderr(&out));
+    let retried = json_output(&out).await;
+    assert_eq!(retried["status"], "executed");
+    assert_eq!(ha_calls.load(Ordering::SeqCst), 2);
+
+    let out = run_mimir(&config, &["outbox", "--all", "--json"]).await;
+    let entries = json_output(&out).await;
+    assert_eq!(entries[0]["status"], "delivered");
+    assert_eq!(entries[0]["attempts"], 2);
+    let out = run_mimir(&config, &["status", "--json"]).await;
+    let status = json_output(&out).await;
+    assert_eq!(status["outbox_pending"], 0);
+
+    // A delivered approval is not retryable.
+    let out = run_mimir(&config, &["retry", &approval_id]).await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("only failed deliveries can be retried"),
+        "{}",
+        stderr(&out)
+    );
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}

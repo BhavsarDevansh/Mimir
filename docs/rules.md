@@ -186,7 +186,7 @@ body = "Departs {{time}} from {{location}}."
 
 ## Delivery targets
 
-By default the draft (title + body) becomes a desktop notification. An optional `[deliver]` table sends it somewhere else instead. The delivery target applies to both `managed` (executed when approved) and `autonomous` (executed immediately, except consequential targets which still wait for approval unless autonomous side effects are enabled); `mimir inbox` shows each suggestion's `deliver=` kind.
+By default the draft (title + body) becomes a desktop notification. An optional `[deliver]` table sends it somewhere else instead. The delivery target applies to both `managed` (executed when approved) and `autonomous` (executed immediately, except consequential targets which still wait for approval unless autonomous side effects are enabled); `mimir inbox` shows each suggestion's `deliver=` kind. Every delivery attempt is recorded in the ledger's outbox: a failure is retried by the daemon with exponential backoff (60 s, 2 min, 4 min, 8 min; up to 5 attempts) and a failed approval can be retried immediately with `mimir retry <approval-id>`. See `mimir outbox` for pending retries and failures.
 
 ```toml
 [deliver]

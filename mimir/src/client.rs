@@ -137,6 +137,15 @@ impl DaemonClient {
             .map_err(|e| ClientError::Decode(e.to_string()))
     }
 
+    /// `POST /retry/{id}` — retry a failed approval's delivery.
+    pub async fn retry(&self, id: &str) -> Result<Approval, ClientError> {
+        let value: Value = self
+            .request_json(reqwest::Method::POST, &format!("/retry/{id}"), None)
+            .await?;
+        serde_json::from_value(value.get("approval").cloned().unwrap_or(Value::Null))
+            .map_err(|e| ClientError::Decode(e.to_string()))
+    }
+
     /// `POST /ingest/calendar`: upsert events and propagate deletions.
     pub async fn ingest_calendar(
         &self,

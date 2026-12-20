@@ -258,13 +258,21 @@ pub async fn sync_mail_store(
                     continue;
                 }
             };
-            report.parsed += 1;
             let relative = file
                 .strip_prefix(root)
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .to_string();
             let id = email_stable_id(&mailbox.account, parsed.message_id.as_deref(), &relative);
+            // A second local copy of the same message (same Message-ID, another
+            // file) is skipped so one email is indexed once and does not churn.
+            if let Some(existing) = ledger.email(&id).await?
+                && existing.source_path != path_text
+            {
+                report.skipped_unchanged += 1;
+                continue;
+            }
+            report.parsed += 1;
             let received_at = parsed.date.or_else(|| mtime_datetime(mtime)).unwrap_or(now);
             let record = mimir_agency::EmailRecord {
                 id,
@@ -498,7 +506,9 @@ pub fn search_mail_store(root: &Path, query: &MailSearchQuery) -> Vec<MailSearch
             path: mail.path.to_string_lossy().to_string(),
         });
     }
-    hits.sort_by_key(|hit| std::cmp::Reverse(hit.received_at));
+    hits.sort_by_key(|hit| (std::cmp::Reverse(hit.received_at), hit.path.clone()));
+    let mut seen = std::collections::BTreeSet::new();
+    hits.retain(|hit| seen.insert(hit.email_id.clone()));
     hits.truncate(limit);
     hits
 }
@@ -564,14 +574,20 @@ mod tests {
         // A folder that makes the account-label heuristic say "outlook".
         std::fs::create_dir_all(account.join("Sync Issues.mbox")).unwrap();
         let now = Utc::now();
+        let ticket_email = raw_email(
+            "Ticketmaster <news@ticketmaster.com>",
+            "Tickets go on sale Friday",
+            &(now - TimeDelta::minutes(10)),
+            "Tickets for the concert go on sale Friday at 9am.",
+        );
         write_emlx(
             &account.join("Inbox.mbox/abc/Data/Messages/1.emlx"),
-            &raw_email(
-                "Ticketmaster <news@ticketmaster.com>",
-                "Tickets go on sale Friday",
-                &(now - TimeDelta::minutes(10)),
-                "Tickets for the concert go on sale Friday at 9am.",
-            ),
+            &ticket_email,
+        );
+        // A duplicate local copy (same Message-ID) must not be indexed twice.
+        write_emlx(
+            &account.join("Inbox.mbox/abc/Data/Messages/1-copy.emlx"),
+            &ticket_email,
         );
         write_emlx(
             &account.join("Inbox.mbox/abc/Data/Messages/2.emlx"),
@@ -611,10 +627,10 @@ mod tests {
         let ledger = Ledger::open_in_memory().await.unwrap();
         let now = Utc::now();
         let report = sync_mail_store(dir.path(), &ledger, now).await.unwrap();
-        assert_eq!(report.files, 2);
+        assert_eq!(report.files, 3);
         assert_eq!(report.new, 2);
         assert_eq!(report.errors, 0);
-        assert_eq!(report.skipped_unchanged, 0);
+        assert_eq!(report.skipped_unchanged, 1, "duplicate copy is skipped");
 
         let emails = ledger.emails(10).await.unwrap();
         assert_eq!(emails.len(), 2);
@@ -633,10 +649,11 @@ mod tests {
                 .all(|email| !email.subject.contains("Re: visa"))
         );
 
-        // Second pass: unchanged files are not re-parsed.
+        // Second pass: unchanged and duplicate files are not re-parsed.
         let report = sync_mail_store(dir.path(), &ledger, now).await.unwrap();
-        assert_eq!(report.skipped_unchanged, 2);
+        assert_eq!(report.skipped_unchanged, 3);
         assert_eq!(report.new, 0);
+        assert_eq!(report.updated, 0);
         assert_eq!(report.parsed, 0);
     }
 

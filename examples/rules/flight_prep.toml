@@ -1,0 +1,26 @@
+# Suggest a brief before an upcoming flight.
+name = "flight.prep"
+description = "Suggest a brief when a flight is within 24 hours"
+version = 1
+cooldown = "12h"
+
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+within = "24h"
+
+[evidence]
+recall_query = "What do I know about {{title}} and my travel preferences?"
+recall_tags = ["dom:travel"]
+mental_model = "preferences"
+max_tokens = 1000
+
+[policy]
+mode = "suggest"
+quiet_hours = "22:00-07:00"
+
+[action]
+type = "agent_run"
+goal = "Prepare a brief for {{title}} on {{date}} at {{time}} from {{location}}."
+tools = ["memory_recall", "get_weather", "get_current_time"]
+notify_title = "Upcoming flight: {{title}}"

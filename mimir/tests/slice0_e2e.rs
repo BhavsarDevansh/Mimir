@@ -1014,6 +1014,138 @@ to = "me@example.com"
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn init_writes_a_webhook_secret_into_the_new_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let data_dir = dir.path().join("data");
+    let rules_dir = dir.path().join("rules");
+    let out = run_mimir_env(
+        &config_path,
+        &["init"],
+        &[
+            ("MIMIR_DATA_DIR", data_dir.to_str().unwrap()),
+            ("MIMIR_RULES_DIR", rules_dir.to_str().unwrap()),
+        ],
+    )
+    .await;
+    assert!(out.status.success(), "init failed: {}", stderr(&out));
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    let parsed: toml::Value = toml::from_str(&text).unwrap();
+    let secret = parsed["daemon"]["webhook_secret"]
+        .as_str()
+        .expect("webhook_secret should be written by init");
+    assert!(secret.len() >= 32, "secret too short: {secret}");
+    assert!(rules_dir.join("flight_prep.toml").exists());
+    assert!(data_dir.exists());
+}
+
+#[test]
+fn example_rules_parse() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/rules");
+    let set = mimir_agency::RuleSet::from_dir(&dir).expect("example rules should load");
+    assert_eq!(set.len(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_test_previews_a_rule_without_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir, "http://127.0.0.1:9", free_port());
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    std::fs::write(
+        rules_dir.join("timer_ping.toml"),
+        r#"
+name = "timer.ping"
+[trigger]
+kind = "timer"
+schedule = "08:00"
+[policy]
+mode = "notify"
+[action]
+type = "notify"
+title = "Ping {{date}}"
+body = "At {{time}}"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        rules_dir.join("event_ping.toml"),
+        r#"
+name = "event.ping"
+[trigger]
+kind = "event_upcoming"
+within = "24h"
+[policy]
+mode = "suggest"
+[action]
+type = "notify"
+title = "Soon: {{title}}"
+body = "At {{time}}"
+"#,
+    )
+    .unwrap();
+
+    let out = run_mimir(&config, &["rules", "test", "timer.ping", "--json"]).await;
+    assert!(out.status.success(), "rules test failed: {}", stderr(&out));
+    let report = json_output(&out).await;
+    assert_eq!(report["rule_name"], "timer.ping");
+    assert_eq!(report["matched"], true);
+    assert_eq!(report["outcome"], "would_notify");
+    assert_eq!(report["deliver"]["type"], "notify");
+    let title = report["title"].as_str().unwrap_or_default();
+    assert!(title.starts_with("Ping "), "{title}");
+    assert!(
+        report["body"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("At ")
+    );
+
+    // Non-timer rules need a trigger; the error is explicit.
+    let missing = run_mimir(&config, &["rules", "test", "event.ping"]).await;
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("needs a trigger"),
+        "{}",
+        stderr(&missing)
+    );
+
+    // With a trigger JSON the same rule previews as a suggestion.
+    let trigger = json!({
+        "id": "dry-run-trigger",
+        "kind": "connector",
+        "occurred_at": "2026-12-19T12:00:00Z",
+        "dedupe_key": "dry-run:event",
+        "tags": ["kind:flight"],
+        "payload": {
+            "type": "event_upcoming",
+            "event_id": "calendar:default:uid-1",
+            "title": "Flight NZ123",
+            "starts_at": "2026-12-19T17:00:00Z",
+            "event_kind": "flight"
+        }
+    });
+    let trigger_path = dir.path().join("trigger.json");
+    std::fs::write(&trigger_path, serde_json::to_string(&trigger).unwrap()).unwrap();
+    let out = run_mimir(
+        &config,
+        &[
+            "rules",
+            "test",
+            "event.ping",
+            "--trigger",
+            trigger_path.to_str().unwrap(),
+            "--json",
+        ],
+    )
+    .await;
+    assert!(out.status.success(), "rules test failed: {}", stderr(&out));
+    let report = json_output(&out).await;
+    assert_eq!(report["outcome"], "would_suggest");
+    assert_eq!(report["title"], "Soon: Flight NZ123");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reload_command_loads_a_new_rule_file() {
     let server = MockServer::start().await;
     mount_backend(&server).await;

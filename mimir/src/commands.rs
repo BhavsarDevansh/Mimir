@@ -8,10 +8,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use mimir_agency::{
-    Approval, CalendarDeletion, CalendarEvent, DecisionRecord, Ledger, Rule, RuleSet, Trigger,
+    AgencyEngine, Approval, CalendarDeletion, CalendarEvent, Clock, DecisionRecord, Deliverer,
+    Ledger, LogNotifier, NotifyOnly, Rule, RuleSet, SystemClock, TimerFired, Trigger, TriggerKind,
+    TriggerPayload,
 };
 use mimir_calendar::{CalDavAuth, CalDavClient, parse_icalendar};
-use mimir_core::config::{Config, example_config_toml};
+use mimir_core::config::{Config, example_config_toml_with_secret};
 use mimir_core::harness::{
     DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig, HarnessEvent, HarnessRequest, default_tool_names,
 };
@@ -27,6 +29,7 @@ use uuid::Uuid;
 use crate::calendar_import::events_from_ical;
 use crate::cli::{CalendarCommand, Cli, Commands, HooksCommand, MemoryCommand, RulesCommand};
 use crate::client::DaemonClient;
+use crate::harness_runner::HarnessRunner;
 
 /// The Hindsight webhook events Mimir subscribes to when registering.
 pub const DEFAULT_WEBHOOK_EVENTS: [&str; 3] = [
@@ -220,7 +223,8 @@ async fn cmd_init(config_arg: Option<&PathBuf>) -> Result<()> {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        std::fs::write(&config_path, example_config_toml())
+        let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        std::fs::write(&config_path, example_config_toml_with_secret(&secret))
             .with_context(|| format!("writing {}", config_path.display()))?;
         #[cfg(unix)]
         {
@@ -254,6 +258,11 @@ async fn cmd_init(config_arg: Option<&PathBuf>) -> Result<()> {
         "Next: set your LLM credentials in {}, then run `mimir start`.",
         config_path.display()
     );
+    if config.daemon.webhook_secret.is_some() {
+        println!(
+            "A webhook secret is set in the config; after starting, run `mimir hooks register` to enable memory-change triggers."
+        );
+    }
     Ok(())
 }
 
@@ -605,6 +614,59 @@ fn rule_action_summary(rule: &Rule) -> &'static str {
     }
 }
 
+fn missing_rule_error(config: &Config, set: &RuleSet, name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "no rule named `{name}` in {} (have: {})",
+        config.rules_dir().display(),
+        set.rules()
+            .iter()
+            .map(|rule| rule.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn dry_run_trigger(
+    rule: &Rule,
+    source: Option<&str>,
+    now: DateTime<Utc>,
+    local_offset_secs: i32,
+) -> Result<Trigger> {
+    use mimir_agency::rule::RuleTriggerKind;
+    if let Some(source) = source {
+        let text = if source == "-" {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("reading trigger from stdin")?;
+            buf
+        } else {
+            std::fs::read_to_string(Path::new(source))
+                .with_context(|| format!("reading {source}"))?
+        };
+        return serde_json::from_str(&text).context("parsing trigger JSON");
+    }
+    if rule.trigger.kind == RuleTriggerKind::Timer {
+        let offset = chrono::FixedOffset::east_opt(local_offset_secs)
+            .ok_or_else(|| anyhow::anyhow!("invalid local UTC offset {local_offset_secs}"))?;
+        return Ok(Trigger::new(
+            TriggerKind::Timer,
+            format!("dry-run:{}", rule.name),
+            now,
+            Vec::new(),
+            TriggerPayload::Timer(TimerFired {
+                rule: rule.name.clone(),
+                schedule: rule.trigger.schedule.clone().unwrap_or_default(),
+                scheduled_for: now.with_timezone(&offset),
+            }),
+        ));
+    }
+    bail!(
+        "rule `{}` needs a trigger: pass --trigger <file.json> (or `-` for stdin)",
+        rule.name
+    )
+}
+
 async fn cmd_rules(config_arg: Option<&PathBuf>, command: Option<RulesCommand>) -> Result<()> {
     let (config, _) = load_config(config_arg)?;
     let set = RuleSet::from_dir(&config.rules_dir())
@@ -635,21 +697,67 @@ async fn cmd_rules(config_arg: Option<&PathBuf>, command: Option<RulesCommand>) 
             Ok(())
         }
         RulesCommand::Show { name } => {
-            let Some(rule) = set.get(&name) else {
-                bail!(
-                    "no rule named `{name}` in {} (have: {})",
-                    config.rules_dir().display(),
-                    set.rules()
-                        .iter()
-                        .map(|r| r.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            };
+            let rule = set
+                .get(&name)
+                .ok_or_else(|| missing_rule_error(&config, &set, &name))?;
             println!(
                 "{}",
                 toml::to_string_pretty(rule).context("rendering rule")?
             );
+            Ok(())
+        }
+        RulesCommand::Test {
+            name,
+            trigger,
+            no_agent,
+            json,
+        } => {
+            let rule = set
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| missing_rule_error(&config, &set, &name))?;
+            let clock = SystemClock;
+            let now = clock.now();
+            let trigger =
+                dry_run_trigger(&rule, trigger.as_deref(), now, clock.local_offset_secs())?;
+            let memory = memory_from_config(&config)?;
+            let ledger = Ledger::open(&config.ledger_path())
+                .await
+                .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
+            let agent = Arc::new(
+                HarnessRunner::from_config(&config, memory.clone())
+                    .map_err(|e| anyhow::anyhow!("building the agent runner: {e}"))?,
+            );
+            let deliverer: Arc<dyn Deliverer> = Arc::new(NotifyOnly(Arc::new(LogNotifier)));
+            let engine = AgencyEngine::new(memory, ledger, set, agent, deliverer, Arc::new(clock));
+            let report = engine.dry_run(&rule, &trigger, !no_agent).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Rule: {} — {}", report.rule_name, report.outcome);
+                println!("  matched: {}", report.matched);
+                println!("  score: {:.2}", report.score);
+                println!("  reason: {}", report.reason);
+                if !report.evidence.is_empty() {
+                    println!("  evidence: {} item(s)", report.evidence.len());
+                    for item in report.evidence.iter().take(5) {
+                        let preview: String = item.text.chars().take(120).collect();
+                        println!("    • {preview}");
+                    }
+                }
+                if let Some(goal) = &report.goal {
+                    println!("  goal: {goal}");
+                }
+                if let Some(title) = &report.title {
+                    println!("  title: {title}");
+                }
+                if let Some(body) = &report.body {
+                    println!("  body: {body}");
+                }
+                if let Some(deliver) = &report.deliver {
+                    println!("  deliver: {}", deliver.kind());
+                }
+            }
             Ok(())
         }
     }

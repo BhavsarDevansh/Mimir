@@ -427,6 +427,14 @@ notifications = "system"
 "#
 }
 
+/// The example config with an active `webhook_secret` (written by `mimir init`).
+pub fn example_config_toml_with_secret(secret: &str) -> String {
+    example_config_toml().replace(
+        "# webhook_secret = \"set-a-secret-and-register-it-with-hindsight\"",
+        &format!("webhook_secret = \"{secret}\""),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +517,14 @@ password = "cal-secret-password"
         let cfg: Config = toml::from_str(example_config_toml()).unwrap();
         assert_eq!(cfg.memory.bank, "devansh");
         assert_eq!(cfg.daemon.listen, "127.0.0.1:7777");
+    }
+
+    #[test]
+    fn example_config_with_secret_activates_the_webhook_secret() {
+        let text = example_config_toml_with_secret("abc123");
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.daemon.webhook_secret.as_deref(), Some("abc123"));
+        assert!(!text.contains("set-a-secret-and-register-it-with-hindsight"));
     }
 
     #[test]

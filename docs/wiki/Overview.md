@@ -85,6 +85,8 @@ Two good habits:
 - Start with `mode = "suggest"`. Promote to `notify` once you trust it.
 - Set a `cooldown` and, for `notify`, `quiet_hours` (e.g. `"22:00-07:00"`).
 
+Before letting a new rule run against real triggers, preview it with `mimir rules test <rule-name>` (timer rules work immediately; other rules take `--trigger trigger.json`; add `--no-agent` to skip the LLM). More ready-to-copy rules are in `examples/rules/` in the repository.
+
 ## Scheduled standing rules
 
 A `timer` rule fires on a local-time schedule — every weekday at 08:00, every Sunday evening, or every few hours — which is how Mimir goes from reacting to calendar events to proactively checking in. For a weekday morning brief:

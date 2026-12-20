@@ -1,0 +1,25 @@
+# Draft a weekly review email on Sunday evening (written to the drafts dir).
+name = "timer.weekly_review"
+description = "Draft a weekly review email on Sunday evening"
+version = 1
+
+[trigger]
+kind = "timer"
+schedule = "sun 18:00"
+
+[evidence]
+recall_query = "What did I work on, plan or learn this week?"
+mental_model = "preferences"
+
+[policy]
+mode = "suggest"
+
+[action]
+type = "agent_run"
+goal = "Draft a short weekly review email."
+tools = ["memory_recall", "get_current_time"]
+notify_title = "Weekly review"
+
+[deliver]
+type = "email_draft"
+to = "me@example.com"

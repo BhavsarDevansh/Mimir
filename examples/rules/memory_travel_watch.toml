@@ -1,0 +1,16 @@
+# Notify when a new travel-related memory lands in the bank.
+name = "travel.watch"
+description = "Notify when new travel memories are retained"
+version = 1
+
+[trigger]
+kind = "memory_changed"
+tags = ["dom:travel"]
+
+[policy]
+mode = "notify"
+
+[action]
+type = "notify"
+title = "New travel memory"
+body = "{{summary}}"

@@ -45,7 +45,7 @@ pub use actions::{
     NotifyOnly, RecordingDeliverer, RecordingNotifier, SystemNotifier,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
-pub use engine::{AgencyEngine, DecisionOutcome};
+pub use engine::{AgencyEngine, DecisionOutcome, DryRunReport};
 pub use error::AgencyError;
 pub use event::{
     CalendarDeletion, CalendarEvent, EventKind, EventOverride, classify_event, events_from_vevents,

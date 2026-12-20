@@ -38,9 +38,7 @@ The reactive side — `mimir run "…"` and `mimir chat` — runs the same bound
 
 ## What's next
 
-The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The next major steps:
-
-- **Setup and ergonomics** — smoother `mimir init` and webhook wiring, rule dry-runs, richer example rules.
+The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. No roadmap items are queued right now; new steps will be listed here as they are chosen, and `docs/architecture.md` records deliberate simplifications and limits.
 
 ## Workspace
 
@@ -95,7 +93,7 @@ mimir approve APPROVAL_ID
 mimir decisions
 ```
 
-Optionally subscribe Mimir to Hindsight memory-change webhooks (set `daemon.webhook_secret` in the config first so deliveries can be verified):
+`mimir init` generates a webhook secret in the config, so subscribing Mimir to Hindsight memory-change webhooks is one command:
 
 ```bash
 mimir hooks register
@@ -114,7 +112,7 @@ Stop the daemon when you are done:
 mimir stop
 ```
 
-`mimir init` writes the example flight-preparation rule to the rules directory; see `docs/rules.md` for the rule language.
+`mimir init` writes the example flight-preparation rule to the rules directory; see `docs/rules.md` for the rule language and `examples/rules/` for ready-to-copy rules (morning brief, calendar check-in reminder, weekly email draft, travel memory watcher). Preview any rule against a trigger without side effects: `mimir rules test <name> [--trigger file.json] [--no-agent]`.
 
 ## Configuration
 

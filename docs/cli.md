@@ -6,7 +6,7 @@ Every command accepts `--config <path>` to override the config file.
 
 | Command | Description |
 |---|---|
-| `mimir init` | Write the example config (if absent) and example rule, create the data and rules directories. |
+| `mimir init` | Write the example config (if absent, with a generated `webhook_secret`) and example rule, create the data and rules directories, and print next steps. |
 | `mimir start` | Spawn `mimir daemon` detached with output appended to `<data_dir>/mimir.log`, wait until `/status` answers. |
 | `mimir daemon` | Run the daemon in the foreground (used by `start`, launchd, systemd, tests). |
 | `mimir stop` | Ask the daemon to shut down (`POST /shutdown`) and wait for it to exit. |
@@ -35,6 +35,7 @@ Both work without the daemon; they need only the config and Hindsight.
 |---|---|
 | `mimir rules list [--json]` | List loaded rules with enabled state, policy mode, trigger, and action. |
 | `mimir rules show <name>` | Print one rule as TOML. |
+| `mimir rules test <name> [--trigger file.json\|-] [--no-agent] [--json]` | Preview what the rule would do for a trigger (evidence, score, policy, draft, delivery target) without writing the ledger, queueing approvals, running the deliverer, or retaining feedback. Timer rules use the current time when `--trigger` is omitted; `--no-agent` skips the LLM and shows the rendered goal. |
 
 ## Memory
 
@@ -48,7 +49,7 @@ Both work without the daemon; they need only the config and Hindsight.
 
 | Command | Description |
 |---|---|
-| `mimir hooks register [--url url] [--secret s] [--event type]… [--json]` | Register Mimir's webhook receiver on the Hindsight bank (`--url` defaults to `http://<daemon.listen>/hooks/hindsight`; the secret defaults to `daemon.webhook_secret` and is required). |
+| `mimir hooks register [--url url] [--secret s] [--event type]… [--json]` | Register Mimir's webhook receiver on the Hindsight bank (`--url` defaults to `http://<daemon.listen>/hooks/hindsight`; the secret defaults to `daemon.webhook_secret`, which `mimir init` now generates). |
 | `mimir hooks list [--json]` | List the bank's registered webhooks. |
 | `mimir hooks remove <id>` | Delete a webhook from the bank. |
 | `mimir doctor [--json]` | Check config, rules, Hindsight `/health`, LLM config, and daemon status. Exits non-zero if a critical check fails. |

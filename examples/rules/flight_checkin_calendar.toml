@@ -1,0 +1,31 @@
+# Offer to put a check-in reminder on the calendar 24 hours before a flight.
+name = "flight.checkin"
+description = "Suggest a calendar reminder to check in before a flight"
+version = 1
+cooldown = "12h"
+
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+within = "36h"
+
+[evidence]
+recall_query = "What do I know about {{title}} and my travel preferences?"
+recall_tags = ["dom:travel"]
+mental_model = "preferences"
+
+[policy]
+mode = "suggest"
+
+[action]
+type = "agent_run"
+goal = "Write a short check-in checklist for {{title}} on {{date}} from {{location}}."
+tools = ["memory_recall", "get_weather"]
+notify_title = "Check-in reminder: {{title}}"
+
+[deliver]
+type = "calendar_event"
+title = "Check in for {{title}}"
+offset = "-24h"
+duration = "30m"
+description = "{{draft_body}}"

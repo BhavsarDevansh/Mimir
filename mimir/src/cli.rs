@@ -185,6 +185,21 @@ pub enum RulesCommand {
         /// The rule name.
         name: String,
     },
+    /// Preview what a rule would do for a trigger, without side effects.
+    Test {
+        /// The rule name.
+        name: String,
+        /// Trigger JSON file, or `-` for stdin. Optional for timer rules, which
+        /// use the current time as their slot.
+        #[arg(long)]
+        trigger: Option<String>,
+        /// Skip the agent run and show the rendered goal instead.
+        #[arg(long)]
+        no_agent: bool,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `mimir memory` subcommands.

@@ -1,0 +1,23 @@
+# Weekday morning brief, drafted into the inbox.
+name = "timer.morning"
+description = "Draft a morning brief on weekdays at 08:00"
+version = 1
+cooldown = "12h"
+
+[trigger]
+kind = "timer"
+schedule = "weekdays 08:00"
+
+[evidence]
+recall_query = "What do I know about today's plans, travel and my preferences?"
+mental_model = "preferences"
+max_tokens = 1000
+
+[policy]
+mode = "suggest"
+
+[action]
+type = "agent_run"
+goal = "Write a short brief for {{date}} covering anything notable today."
+tools = ["memory_recall", "get_current_time"]
+notify_title = "Morning brief — {{date}}"

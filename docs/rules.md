@@ -197,6 +197,19 @@ For `memory_changed`: `event`, `document_id`, `summary`, `trigger_id`, `rule_nam
 
 For `timer`: `scheduled_for` (RFC 3339 with local offset), `date` (local, e.g. `Monday 21 December 2026`), `time` (local `HH:MM`), `schedule` (the rule's schedule expression), `rule` (the rule name), `trigger_id`, `rule_name`, `dedupe_key`.
 
+## Testing a rule
+
+Preview a rule without side effects — no ledger rows, no inbox item, no delivery, no cooldown, no feedback retained:
+
+```bash
+mimir rules test timer.morning --no-agent
+mimir rules test flight.prep --trigger trigger.json
+```
+
+Timer rules use the current time as their slot when `--trigger` is omitted; other rules need a trigger JSON file (same shape as `mimir trigger`, or `-` for stdin). `--no-agent` skips the LLM and reports the rendered goal; `--json` prints the full report (`outcome`, `score`, `reason`, `evidence`, `title`, `body`, `deliver`). A rule that would be skipped for cooldown, disabled, or not matching the trigger is reported plainly.
+
+Ready-to-copy rules live in `examples/rules/` in the repository.
+
 ## Reloading
 
 After editing rule files, run `mimir reload` (or send SIGHUP to the daemon). `POST /reload` re-reads the rules directory and swaps the active set; invalid TOML is rejected without replacing the working set. Timer schedules are read from the active set on every scheduler tick, so reload also applies schedule changes.

@@ -88,6 +88,39 @@ impl DecisionOutcome {
     }
 }
 
+/// A no-side-effects preview of what a rule would do for a trigger.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DryRunReport {
+    /// Rule name.
+    pub rule_name: String,
+    /// Whether the trigger matched the rule's selector.
+    pub matched: bool,
+    /// Outcome: `disabled`, `not_matched`, `skipped_cooldown`, `ignored`,
+    /// `would_suggest`, `would_notify`, or `failed`.
+    pub outcome: String,
+    /// Human-readable explanation.
+    pub reason: String,
+    /// Deterministic score (zero when not computed).
+    pub score: f64,
+    /// Evidence gathered from memory.
+    #[serde(default)]
+    pub evidence: Vec<Evidence>,
+    /// Whether a mental model was available.
+    pub has_mental_model: bool,
+    /// Draft title, when a draft was produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Draft body, when a draft was produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The delivery that would run, when a draft was produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver: Option<DeliverAction>,
+    /// Rendered agent goal when the agent run was skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+}
+
 /// The engine wiring: memory, ledger, rules, the agent runner, the deliverer,
 /// and the clock.
 pub struct AgencyEngine {
@@ -203,6 +236,126 @@ impl AgencyEngine {
         }
         self.ledger.mark_trigger_processed(&trigger.id, now).await?;
         Ok(records)
+    }
+
+    /// Preview what `rule` would do for `trigger` without writing the ledger,
+    /// queueing an approval, running the deliverer, or retaining feedback.
+    ///
+    /// When `run_agent` is false, an `agent_run` action is not executed; the
+    /// rendered goal is reported instead.
+    pub async fn dry_run(
+        &self,
+        rule: &Rule,
+        trigger: &Trigger,
+        run_agent: bool,
+    ) -> Result<DryRunReport, AgencyError> {
+        let now = self.clock.now();
+        let mut report = DryRunReport {
+            rule_name: rule.name.clone(),
+            matched: false,
+            outcome: "not_matched".to_string(),
+            reason: String::new(),
+            score: 0.0,
+            evidence: Vec::new(),
+            has_mental_model: false,
+            title: None,
+            body: None,
+            deliver: None,
+            goal: None,
+        };
+        if !rule.enabled {
+            report.outcome = "disabled".into();
+            report.reason = "rule is disabled".into();
+            return Ok(report);
+        }
+        if !rule.trigger.matches(&rule.name, trigger, now) {
+            report.reason = "trigger does not match the rule's selector".into();
+            return Ok(report);
+        }
+        report.matched = true;
+
+        let last_fired = self.ledger.rule_last_fired(&rule.name).await?;
+        let cooldown = rule.cooldown_duration();
+        if policy::in_cooldown(last_fired, now, cooldown) {
+            report.outcome = "skipped_cooldown".into();
+            report.reason = "rule is in cooldown".into();
+            return Ok(report);
+        }
+
+        let (evidence, mental_model) = match self.gather_evidence(rule, trigger, now).await {
+            Ok(gathered) => gathered,
+            Err(e) => {
+                report.outcome = "failed".into();
+                report.reason = format!("evidence gathering failed: {e}");
+                return Ok(report);
+            }
+        };
+        let score = scoring::score(trigger, now, evidence.len(), mental_model.is_some());
+        report.score = score.total;
+        report.evidence = evidence.clone();
+        report.has_mental_model = mental_model.is_some();
+
+        let local_time = self.clock.local_time();
+        let policy_decision = policy::decide(rule, &score, local_time, last_fired, now, cooldown);
+        match policy_decision {
+            PolicyDecision::SkipCooldown => {
+                report.outcome = "skipped_cooldown".into();
+                report.reason = "rule is in cooldown".into();
+                return Ok(report);
+            }
+            PolicyDecision::Ignore { reason } => {
+                report.outcome = "ignored".into();
+                report.reason = reason;
+                return Ok(report);
+            }
+            PolicyDecision::Suggest { reason } => {
+                report.outcome = "would_suggest".into();
+                report.reason = reason;
+            }
+            PolicyDecision::Notify => {
+                report.outcome = "would_notify".into();
+                report.reason = "policy mode notify".into();
+            }
+        }
+
+        if let RuleAction::AgentRun {
+            goal, notify_title, ..
+        } = &rule.action
+        {
+            if !run_agent {
+                let vars = template_vars(trigger, &rule.name);
+                let rendered_goal = render_template(goal, &vars);
+                report.title = Some(match notify_title {
+                    Some(template) => render_template(template, &vars),
+                    None => title_from_goal(&rendered_goal),
+                });
+                report.goal = Some(rendered_goal);
+                report.reason.push_str(" (agent not run)");
+                return Ok(report);
+            }
+        }
+
+        match self
+            .draft(rule, trigger, &evidence, mental_model.as_ref())
+            .await
+        {
+            Ok((title, body)) => match build_delivery(rule, trigger, &title, &body, now) {
+                Ok(deliver) => {
+                    report.title = Some(title);
+                    report.body = Some(body);
+                    report.deliver = Some(deliver);
+                }
+                Err(e) => {
+                    report.outcome = "failed".into();
+                    report.reason = format!("preparing delivery failed: {e}");
+                }
+            },
+            Err(e) => {
+                report.outcome = "failed".into();
+                report.reason = format!("drafting failed: {e}");
+            }
+        }
+        Ok(report)
     }
 
     async fn evaluate_rule(
@@ -1185,6 +1338,80 @@ start = "not-a-date"
             records[0].reason
         );
         assert!(engine.pending_approvals().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_previews_without_side_effects() {
+        let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Bring a raincoat.")).await;
+        let rule = RuleSet::parse_rule(FLIGHT_RULE).unwrap();
+        let trigger = flight_trigger(5);
+
+        let report = fx.engine.dry_run(&rule, &trigger, true).await.unwrap();
+        assert!(report.matched);
+        assert_eq!(report.outcome, "would_suggest");
+        assert!(report.score > 0.5, "{}", report.score);
+        assert!(!report.evidence.is_empty());
+        assert!(report.has_mental_model);
+        assert_eq!(
+            report.title.as_deref(),
+            Some("Upcoming flight: Flight NZ123")
+        );
+        assert_eq!(report.body.as_deref(), Some("Bring a raincoat."));
+        assert_eq!(
+            report.deliver,
+            Some(DeliverAction::Notify {
+                title: "Upcoming flight: Flight NZ123".into(),
+                body: "Bring a raincoat.".into(),
+            })
+        );
+
+        // No ledger rows, no approvals, no notifications, no cooldown.
+        assert!(fx.engine.pending_approvals().await.unwrap().is_empty());
+        assert!(fx.engine.ledger().decisions(10).await.unwrap().is_empty());
+        assert_eq!(
+            fx.engine
+                .ledger()
+                .rule_last_fired("flight.prep")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(fx.notifier.sent().is_empty());
+        assert_eq!(
+            fx.agent.requests().len(),
+            1,
+            "the agent ran for the preview"
+        );
+
+        // --no-agent skips the model and reports the rendered goal instead.
+        let report = fx.engine.dry_run(&rule, &trigger, false).await.unwrap();
+        assert_eq!(report.outcome, "would_suggest");
+        assert_eq!(fx.agent.requests().len(), 1);
+        let goal = report.goal.as_deref().unwrap();
+        assert!(goal.contains("Flight NZ123"), "{goal}");
+        assert!(report.title.is_some());
+        assert!(report.body.is_none());
+        assert!(report.deliver.is_none());
+        assert!(report.reason.contains("agent not run"), "{}", report.reason);
+
+        // Non-matching and disabled rules are reported plainly.
+        let mut other = flight_trigger(5);
+        if let TriggerPayload::EventUpcoming(event) = &mut other.payload {
+            event.event_kind = "appointment".into();
+        }
+        let report = fx.engine.dry_run(&rule, &other, true).await.unwrap();
+        assert!(!report.matched);
+        assert_eq!(report.outcome, "not_matched");
+        let mut disabled = rule.clone();
+        disabled.enabled = false;
+        let report = fx.engine.dry_run(&disabled, &trigger, true).await.unwrap();
+        assert_eq!(report.outcome, "disabled");
+
+        // Once the rule has actually fired, a dry run reports the cooldown.
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        fx.engine.process_trigger(&trigger).await.unwrap();
+        let report = fx.engine.dry_run(&rule, &trigger, true).await.unwrap();
+        assert_eq!(report.outcome, "skipped_cooldown");
     }
 
     #[tokio::test]

@@ -63,7 +63,7 @@ A rule is one `.toml` file in the rules directory (see `docs/rules.md` for all f
 4. **Policy** (`mimir-agency::policy`) — order: cooldown → mode (`ignore` records an ignore) → `min_score` → quiet hours. `notify` mode downgrades to `suggest` inside quiet hours. `suggest` is the default mode.
 5. **Action** — `agent_run` (bounded harness with an allow-listed tool subset; goal and title are `{{var}}` templates over the trigger) or `notify` (fixed templates). In `suggest` mode the draft is stored as an approval and the rule's cooldown starts; in `notify` mode it is delivered immediately, the outcome is retained, and the cooldown starts.
 
-Every evaluated rule produces a `DecisionRecord` (rule name + version, score, outcome, reason, evidence list with memory ids). Rule failures become `failed` decisions rather than aborting other rules.
+Every evaluated rule produces a `DecisionRecord` (rule name + version, score, outcome, reason, evidence list with memory ids). Rule failures become `failed` decisions rather than aborting other rules. `AgencyEngine::dry_run` mirrors the same evaluation for `mimir rules test` without writing the ledger, queueing approvals, delivering, or touching cooldowns; `--no-agent` stops before the harness run and reports the rendered goal.
 
 ## Approvals and feedback
 

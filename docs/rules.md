@@ -1,6 +1,6 @@
 # Rules
 
-A rule is one `.toml` file in the rules directory (`~/.config/mimir/rules` by default). Every file is one rule; files are loaded sorted by name and names must be unique. Restart the daemon after editing rules.
+A rule is one `.toml` file in the rules directory (`~/.config/mimir/rules` by default). Every file is one rule; files are loaded sorted by name and names must be unique. After editing rules, run `mimir reload` (or restart the daemon).
 
 ```toml
 name = "flight.prep"
@@ -19,8 +19,13 @@ mental_model = "preferences"
 max_tokens = 1000
 budget = "low"
 
+[[context]]               # optional; deterministic Rust context packs
+type = "calendar_window"
+before = "2h"
+after = "24h"
+
 [policy]
-mode = "suggest"          # "suggest" (default), "notify", "ignore"
+mode = "managed"          # "managed" (default), "autonomous", "prohibited"
 quiet_hours = "22:00-07:00"
 min_score = 0.0           # default unset (no floor)
 
@@ -74,7 +79,7 @@ recall_query = "What do I know about today's plans and my preferences?"
 mental_model = "preferences"
 
 [policy]
-mode = "suggest"
+mode = "managed"
 
 [action]
 type = "agent_run"
@@ -93,6 +98,24 @@ notify_title = "Morning brief — {{date}}"
 | `max_tokens` | Recall result budget (default 1000). |
 | `budget` | Recall thoroughness: `low` (default, fastest), `mid`, or `high`. Hindsight's reranker dominates recall latency, so `low` is the default. |
 
+## Context packs
+
+Context packs are structured facts Rust gathers *before* the agent runs, so the model reasons over known data instead of fetching it. Each pack is injected into the agent prompt as `[context:<source>] …` and recorded on the decision for audit. Declare zero or more with `[[context]]` tables:
+
+```toml
+[[context]]
+type = "calendar_window"
+before = "2h"      # default 6h
+after = "24h"     # default 24h
+
+[[context]]
+type = "weather"
+location = "{{location}}"   # optional template; defaults to the trigger's event location
+```
+
+- `calendar_window` — events from Mimir's ledger around the trigger's anchor (an event's start, a timer's slot, else now), recurring series expanded, with overlapping pairs flagged as conflicts.
+- `weather` — current weather at the location from the daemon's context provider (wttr.in). Unavailable providers are logged and skipped rather than failing the decision.
+
 ## Scoring and policy
 
 The deterministic score is `0.3 + 0.4*urgency + 0.2*evidence + 0.1*has_mental_model`, clamped to `0..=1`.
@@ -104,17 +127,19 @@ The deterministic score is `0.3 + 0.4*urgency + 0.2*evidence + 0.1*has_mental_mo
 
 Policy order: cooldown → mode → `min_score` → quiet hours.
 
-- `suggest` — draft goes to the inbox (`mimir inbox`); nothing is delivered until approved.
-- `notify` — draft is delivered immediately and the outcome is retained as feedback. Inside `quiet_hours` (local time, window may cross midnight) a notify is downgraded to a suggestion.
-- `ignore` — record an ignore and do nothing.
+- `managed` (default) — the draft goes to the inbox (`mimir inbox`); nothing is delivered until approved.
+- `autonomous` — safe outcomes (notifications, email draft files) are delivered immediately and the outcome is retained as feedback. **Consequential** deliveries (Home Assistant calls, calendar writes) are routed through the inbox like `managed` unless `[actions] allow_autonomous_side_effects = true` is set explicitly. Inside `quiet_hours` (local time, window may cross midnight) an autonomous rule is downgraded to `managed`.
+- `prohibited` — record the decision and do nothing.
 
-Ignored and skipped decisions are still audited in `mimir decisions`.
+Legacy mode names from earlier versions still parse: `suggest` → `managed`, `notify` → `autonomous`, `ignore` → `prohibited`.
+
+Ignored and skipped decisions are still audited in `mimir decisions`, including the context packs and evidence used.
 
 ## Actions
 
 ### `type = "agent_run"`
 
-Runs the bounded harness with the rendered `goal`, the gathered evidence and mental model as context, and only the tools named in `tools` (empty = the default tool set). The default tool set is `memory_recall`, `memory_remember`, `get_current_time`, `get_weather`. `memory_reflect` is available but opt-in (name it in `tools`) because Hindsight's reflect agent can take minutes; `memory_recall` uses the fast low-budget retrieval unless the rule sets `evidence.budget`.
+Runs the bounded harness with the rendered `goal`, the gathered evidence, context packs and mental model as context, and only the tools named in `tools` (empty = the default tool set). The default tool set is `memory_recall`, `memory_remember`, `get_current_time`, `get_weather`, and `calendar_search` (a typed Rust tool over Mimir's calendar ledger: `from`/`to` RFC 3339, optional `query`, `limit`). `memory_reflect` (slow) and `memory_forget` (deletes a document by id, refusing feedback documents) are available but opt-in (name them in `tools`); `memory_recall` uses the fast low-budget retrieval unless the rule sets `evidence.budget`.
 
 - `max_turns` overrides the harness round budget.
 - `max_seconds` overrides the wall-clock budget.
@@ -135,7 +160,7 @@ body = "Departs {{time}} from {{location}}."
 
 ## Delivery targets
 
-By default the draft (title + body) becomes a desktop notification. An optional `[deliver]` table sends it somewhere else instead. The delivery target applies to both `suggest` (executed when you approve) and `notify` (executed immediately); `mimir inbox` shows each suggestion's `deliver=` kind.
+By default the draft (title + body) becomes a desktop notification. An optional `[deliver]` table sends it somewhere else instead. The delivery target applies to both `managed` (executed when approved) and `autonomous` (executed immediately, except consequential targets which still wait for approval unless autonomous side effects are enabled); `mimir inbox` shows each suggestion's `deliver=` kind.
 
 ```toml
 [deliver]
@@ -206,7 +231,7 @@ mimir rules test timer.morning --no-agent
 mimir rules test flight.prep --trigger trigger.json
 ```
 
-Timer rules use the current time as their slot when `--trigger` is omitted; other rules need a trigger JSON file (same shape as `mimir trigger`, or `-` for stdin). `--no-agent` skips the LLM and reports the rendered goal; `--json` prints the full report (`outcome`, `score`, `reason`, `evidence`, `title`, `body`, `deliver`). A rule that would be skipped for cooldown, disabled, or not matching the trigger is reported plainly.
+Timer rules use the current time as their slot when `--trigger` is omitted; other rules need a trigger JSON file (same shape as `mimir trigger`, or `-` for stdin). `--no-agent` skips the LLM and reports the rendered goal; `--json` prints the full report (`outcome`, `score`, `reason`, `evidence`, `context`, `title`, `body`, `deliver`). Outcomes are `would_manage`, `would_autonomous` (or `would_manage` when a consequential delivery needs approval), `prohibited`, `skipped_cooldown`, `disabled`, `not_matched`, or `failed`.
 
 Ready-to-copy rules live in `examples/rules/` in the repository.
 
@@ -222,7 +247,7 @@ name = "timer.stretch"
 kind = "timer"
 schedule = "every 2h"
 [policy]
-mode = "notify"
+mode = "autonomous"
 quiet_hours = "22:00-07:00"
 [action]
 type = "notify"
@@ -238,7 +263,7 @@ name = "travel.watch"
 kind = "memory_changed"
 tags = ["dom:travel"]
 [policy]
-mode = "notify"
+mode = "autonomous"
 [action]
 type = "notify"
 title = "New travel memory"

@@ -366,6 +366,30 @@ async fn cli_memory_commands_talk_to_hindsight() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cli_memory_forget_deletes_a_document() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path(
+            "/v1/default/banks/devansh/documents/mimir:test:to-forget",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"deleted": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir, &server.uri(), free_port());
+
+    let out = run_mimir(
+        &config,
+        &["memory", "forget", "mimir:test:to-forget", "--json"],
+    )
+    .await;
+    assert!(out.status.success(), "forget failed: {}", stderr(&out));
+    let body = json_output(&out).await;
+    assert_eq!(body["forgot"], "mimir:test:to-forget");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn harness_cli_run_and_chat_use_the_mock_llm() {
     let server = MockServer::start().await;
     mount_backend(&server).await;
@@ -1090,7 +1114,7 @@ body = "At {{time}}"
     let report = json_output(&out).await;
     assert_eq!(report["rule_name"], "timer.ping");
     assert_eq!(report["matched"], true);
-    assert_eq!(report["outcome"], "would_notify");
+    assert_eq!(report["outcome"], "would_autonomous");
     assert_eq!(report["deliver"]["type"], "notify");
     let title = report["title"].as_str().unwrap_or_default();
     assert!(title.starts_with("Ping "), "{title}");
@@ -1141,7 +1165,7 @@ body = "At {{time}}"
     .await;
     assert!(out.status.success(), "rules test failed: {}", stderr(&out));
     let report = json_output(&out).await;
-    assert_eq!(report["outcome"], "would_suggest");
+    assert_eq!(report["outcome"], "would_manage");
     assert_eq!(report["title"], "Soon: Flight NZ123");
 }
 

@@ -56,6 +56,9 @@ pub struct Config {
 pub struct ActionsConfig {
     /// Directory email drafts are written to (default `<data_dir>/drafts`).
     pub drafts_dir: Option<PathBuf>,
+    /// Allow `autonomous` rules to perform consequential deliveries (Home
+    /// Assistant calls, calendar writes) without approval. Off by default.
+    pub allow_autonomous_side_effects: bool,
     /// Home Assistant REST API settings.
     pub home_assistant: HomeAssistantConfig,
     /// CalDAV write-back settings.
@@ -413,6 +416,7 @@ notifications = "system"
 
 [actions]
 # drafts_dir = "…"                # email drafts (default: <data_dir>/drafts)
+# allow_autonomous_side_effects = false  # autonomous rules may call HA/CalDAV without approval
 [actions.home_assistant]
 # base_url = "http://homeassistant.local:8123"
 # token_env = "HOME_ASSISTANT_TOKEN"   # or token = "…"

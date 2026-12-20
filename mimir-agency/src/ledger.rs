@@ -15,6 +15,7 @@ use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 use crate::actions::DeliverAction;
+use crate::context::ContextBlock;
 use crate::error::AgencyError;
 use crate::event::{CalendarEvent, EventKind};
 use crate::trigger::{Trigger, TriggerKind, TriggerPayload};
@@ -92,6 +93,9 @@ pub struct DecisionRecord {
     pub reason: String,
     /// Evidence the decision was based on.
     pub evidence: Vec<Evidence>,
+    /// Deterministic context packs handed to the agent, if any.
+    #[serde(default)]
+    pub context: Vec<ContextBlock>,
     /// When the decision was made.
     pub created_at: DateTime<Utc>,
 }
@@ -205,6 +209,7 @@ const SCHEMA: &[&str] = &[
         outcome TEXT NOT NULL,
         reason TEXT NOT NULL,
         evidence_json TEXT NOT NULL DEFAULT '[]',
+        context_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL
     )",
     "CREATE TABLE IF NOT EXISTS approvals (
@@ -248,36 +253,61 @@ impl Ledger {
 
     /// Add columns introduced after a ledger was first created.
     async fn migrate(pool: &SqlitePool) -> Result<(), AgencyError> {
-        const COLUMN_MIGRATIONS: &[(&str, &str)] = &[
-            ("href", "ALTER TABLE events ADD COLUMN href TEXT"),
-            ("timezone", "ALTER TABLE events ADD COLUMN timezone TEXT"),
+        const COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
+            ("events", "href", "ALTER TABLE events ADD COLUMN href TEXT"),
             (
+                "events",
+                "timezone",
+                "ALTER TABLE events ADD COLUMN timezone TEXT",
+            ),
+            (
+                "events",
                 "exdates_json",
                 "ALTER TABLE events ADD COLUMN exdates_json TEXT NOT NULL DEFAULT '[]'",
             ),
             (
+                "events",
                 "overrides_json",
                 "ALTER TABLE events ADD COLUMN overrides_json TEXT NOT NULL DEFAULT '[]'",
             ),
+            (
+                "decisions",
+                "context_json",
+                "ALTER TABLE decisions ADD COLUMN context_json TEXT NOT NULL DEFAULT '[]'",
+            ),
         ];
-        for (column, ddl) in COLUMN_MIGRATIONS {
-            if Self::has_event_column(pool, column).await? {
+        for (table, column, ddl) in COLUMN_MIGRATIONS {
+            if Self::has_column(pool, table, column).await? {
                 continue;
             }
             // Another process (daemon vs CLI) may migrate concurrently; if the
             // column appeared meanwhile, the re-check accepts it.
             let altered = sqlx::raw_sql(*ddl).execute(pool).await;
-            if altered.is_err() && !Self::has_event_column(pool, column).await? {
+            if altered.is_err() && !Self::has_column(pool, table, column).await? {
                 altered?;
             }
         }
         Ok(())
     }
 
-    async fn has_event_column(pool: &SqlitePool, column: &str) -> Result<bool, AgencyError> {
-        let columns = sqlx::query("PRAGMA table_info(events)")
-            .fetch_all(pool)
-            .await?;
+    async fn has_column(pool: &SqlitePool, table: &str, column: &str) -> Result<bool, AgencyError> {
+        let columns = match table {
+            "events" => {
+                sqlx::query("PRAGMA table_info(events)")
+                    .fetch_all(pool)
+                    .await?
+            }
+            "decisions" => {
+                sqlx::query("PRAGMA table_info(decisions)")
+                    .fetch_all(pool)
+                    .await?
+            }
+            other => {
+                return Err(AgencyError::Ledger(format!(
+                    "unknown table `{other}` in migration"
+                )));
+            }
+        };
         Ok(columns.iter().any(|row| {
             row.try_get::<String, _>("name")
                 .is_ok_and(|name| name == column)
@@ -450,6 +480,47 @@ impl Ledger {
         row.as_ref().map(Self::row_to_event).transpose()
     }
 
+    /// Non-cancelled event occurrences overlapping `[from, to)`.
+    ///
+    /// Recurring series are expanded into occurrences whose start lies in the
+    /// window; one-off events count when they overlap it.
+    pub async fn occurrences_between(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<CalendarEvent>, AgencyError> {
+        let rows = sqlx::query(
+            "SELECT * FROM events
+             WHERE (status IS NULL OR UPPER(status) != 'CANCELLED')
+               AND (
+                 recurrence_rule IS NOT NULL
+                 OR (starts_at < ? AND COALESCE(ends_at, starts_at) > ?)
+               )
+             ORDER BY starts_at ASC
+             LIMIT 500",
+        )
+        .bind(fmt_ts(to))
+        .bind(fmt_ts(from))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in &rows {
+            let event = Self::row_to_event(row)?;
+            if event.is_recurring() {
+                let expand_from = from - chrono::Duration::seconds(1);
+                for occurrence in event.occurrences_between(expand_from, to) {
+                    if occurrence.starts_at >= from && occurrence.starts_at < to {
+                        out.push(occurrence);
+                    }
+                }
+            } else {
+                out.push(event);
+            }
+        }
+        out.sort_by_key(|event| event.starts_at);
+        Ok(out)
+    }
+
     /// Delete a stored event. Returns `true` when a row was removed.
     pub async fn delete_event(&self, id: &str) -> Result<bool, AgencyError> {
         let result = sqlx::query("DELETE FROM events WHERE id = ?")
@@ -595,10 +666,12 @@ impl Ledger {
     pub async fn record_decision(&self, decision: &DecisionRecord) -> Result<(), AgencyError> {
         let evidence = serde_json::to_string(&decision.evidence)
             .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        let context = serde_json::to_string(&decision.context)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
         sqlx::query(
             "INSERT INTO decisions
-                (id, trigger_id, rule_name, rule_version, score, outcome, reason, evidence_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (id, trigger_id, rule_name, rule_version, score, outcome, reason, evidence_json, context_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&decision.id)
         .bind(&decision.trigger_id)
@@ -608,6 +681,7 @@ impl Ledger {
         .bind(&decision.outcome)
         .bind(&decision.reason)
         .bind(evidence)
+        .bind(context)
         .bind(fmt_ts(decision.created_at))
         .execute(&self.pool)
         .await?;
@@ -618,6 +692,9 @@ impl Ledger {
         let evidence_json: String = row.try_get("evidence_json")?;
         let evidence: Vec<Evidence> = serde_json::from_str(&evidence_json)
             .map_err(|e| AgencyError::Ledger(format!("invalid stored evidence: {e}")))?;
+        let context_json: String = row.try_get("context_json")?;
+        let context: Vec<ContextBlock> = serde_json::from_str(&context_json)
+            .map_err(|e| AgencyError::Ledger(format!("invalid stored context: {e}")))?;
         let rule_version: i64 = row.try_get("rule_version")?;
         Ok(DecisionRecord {
             id: row.try_get("id")?,
@@ -628,6 +705,7 @@ impl Ledger {
             outcome: row.try_get("outcome")?,
             reason: row.try_get("reason")?,
             evidence,
+            context,
             created_at: parse_ts(&row.try_get::<String, _>("created_at")?)?,
         })
     }
@@ -1215,6 +1293,7 @@ mod tests {
                 score: Some(0.9),
                 mentioned_at: None,
             }],
+            context: vec![],
             created_at: at("2026-12-19T12:00:00Z"),
         };
         ledger.record_decision(&decision).await.unwrap();
@@ -1384,6 +1463,7 @@ mod tests {
             outcome: "ignored".into(),
             reason: "old".into(),
             evidence: vec![],
+            context: vec![],
             created_at: at("2026-05-01T00:00:00Z"),
         };
         let fresh_decision = DecisionRecord {

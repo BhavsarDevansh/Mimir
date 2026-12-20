@@ -8,7 +8,7 @@ kind = "memory_changed"
 tags = ["dom:travel"]
 
 [policy]
-mode = "notify"
+mode = "autonomous"
 
 [action]
 type = "notify"

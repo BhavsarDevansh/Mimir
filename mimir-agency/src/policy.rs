@@ -61,17 +61,18 @@ fn parse_hhmm(raw: &str) -> Result<u16, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
     /// Do nothing; `reason` is recorded in the decision log.
-    Ignore {
-        /// Why the rule was ignored.
+    Prohibited {
+        /// Why the rule is prohibited now.
         reason: String,
     },
     /// The rule is in cooldown; recorded but not acted on.
     SkipCooldown,
-    /// Draft and deliver automatically.
-    Notify,
+    /// Proceed without asking (consequential deliveries are still gated by
+    /// the engine unless autonomous side effects are enabled).
+    Autonomous,
     /// Draft and queue for approval; `reason` explains any downgrade.
-    Suggest {
-        /// Why the suggestion is queued (e.g. mode, quiet hours).
+    Managed {
+        /// Why the outcome is managed (e.g. mode, quiet hours).
         reason: String,
     },
 }
@@ -109,15 +110,15 @@ pub fn decide(
         return PolicyDecision::SkipCooldown;
     }
 
-    if rule.policy.mode == PolicyMode::Ignore {
-        return PolicyDecision::Ignore {
-            reason: "rule policy mode is ignore".into(),
+    if rule.policy.mode == PolicyMode::Prohibited {
+        return PolicyDecision::Prohibited {
+            reason: "rule policy mode is prohibited".into(),
         };
     }
 
     if let Some(min_score) = rule.policy.min_score {
         if score.total < min_score {
-            return PolicyDecision::Ignore {
+            return PolicyDecision::Prohibited {
                 reason: format!(
                     "score {:.2} is below min_score {:.2}",
                     score.total, min_score
@@ -127,23 +128,23 @@ pub fn decide(
     }
 
     match rule.policy.mode {
-        PolicyMode::Ignore => unreachable!("handled above"),
-        PolicyMode::Suggest => PolicyDecision::Suggest {
-            reason: format!("policy mode suggest (score {:.2})", score.total),
+        PolicyMode::Prohibited => unreachable!("handled above"),
+        PolicyMode::Managed => PolicyDecision::Managed {
+            reason: format!("policy mode managed (score {:.2})", score.total),
         },
-        PolicyMode::Notify => {
+        PolicyMode::Autonomous => {
             if let Some(window) = &rule.policy.quiet_hours {
                 if let Ok(quiet) = QuietHours::parse(window) {
                     if quiet.contains(local_time) {
-                        return PolicyDecision::Suggest {
+                        return PolicyDecision::Managed {
                             reason: format!(
-                                "quiet hours {window}: downgraded auto-notify to suggestion"
+                                "quiet hours {window}: downgraded autonomous to managed"
                             ),
                         };
                     }
                 }
             }
-            PolicyDecision::Notify
+            PolicyDecision::Autonomous
         }
     }
 }
@@ -168,6 +169,7 @@ mod tests {
                 schedule: None,
             },
             evidence: None,
+            context: vec![],
             policy: RulePolicy {
                 mode,
                 quiet_hours: quiet.map(str::to_string),
@@ -230,7 +232,7 @@ mod tests {
 
     #[test]
     fn cooldown_wins_over_everything() {
-        let r = rule(PolicyMode::Suggest, None, None);
+        let r = rule(PolicyMode::Managed, None, None);
         let last = now() - chrono::Duration::hours(1);
         let decision = decide(
             &r,
@@ -245,7 +247,7 @@ mod tests {
 
     #[test]
     fn expired_cooldown_allows_acting() {
-        let r = rule(PolicyMode::Suggest, None, None);
+        let r = rule(PolicyMode::Managed, None, None);
         let last = now() - chrono::Duration::hours(7);
         let decision = decide(
             &r,
@@ -255,41 +257,41 @@ mod tests {
             now(),
             Duration::from_secs(6 * 3600),
         );
-        assert!(matches!(decision, PolicyDecision::Suggest { .. }));
+        assert!(matches!(decision, PolicyDecision::Managed { .. }));
     }
 
     #[test]
-    fn ignore_mode_ignores() {
-        let r = rule(PolicyMode::Ignore, None, None);
+    fn prohibited_mode_does_nothing() {
+        let r = rule(PolicyMode::Prohibited, None, None);
         let decision = decide(&r, &score(0.9), t(12, 0), None, now(), Duration::ZERO);
-        assert!(matches!(decision, PolicyDecision::Ignore { .. }));
+        assert!(matches!(decision, PolicyDecision::Prohibited { .. }));
     }
 
     #[test]
     fn score_below_minimum_is_ignored() {
-        let r = rule(PolicyMode::Suggest, None, Some(0.75));
+        let r = rule(PolicyMode::Managed, None, Some(0.75));
         let decision = decide(&r, &score(0.5), t(12, 0), None, now(), Duration::ZERO);
-        assert!(matches!(decision, PolicyDecision::Ignore { .. }));
+        assert!(matches!(decision, PolicyDecision::Prohibited { .. }));
         let decision = decide(&r, &score(0.8), t(12, 0), None, now(), Duration::ZERO);
-        assert!(matches!(decision, PolicyDecision::Suggest { .. }));
+        assert!(matches!(decision, PolicyDecision::Managed { .. }));
     }
 
     #[test]
-    fn quiet_hours_downgrade_auto_notify_to_suggest() {
-        let r = rule(PolicyMode::Notify, Some("22:00-07:00"), None);
+    fn quiet_hours_downgrade_autonomous_to_managed() {
+        let r = rule(PolicyMode::Autonomous, Some("22:00-07:00"), None);
         let decision = decide(&r, &score(0.9), t(23, 0), None, now(), Duration::ZERO);
         match decision {
-            PolicyDecision::Suggest { reason } => assert!(reason.contains("quiet hours")),
-            other => panic!("expected Suggest, got {other:?}"),
+            PolicyDecision::Managed { reason } => assert!(reason.contains("quiet hours")),
+            other => panic!("expected Managed, got {other:?}"),
         }
         let daytime = decide(&r, &score(0.9), t(12, 0), None, now(), Duration::ZERO);
-        assert_eq!(daytime, PolicyDecision::Notify);
+        assert_eq!(daytime, PolicyDecision::Autonomous);
     }
 
     #[test]
-    fn suggest_mode_never_auto_notifies() {
-        let r = rule(PolicyMode::Suggest, None, None);
+    fn managed_mode_never_auto_runs() {
+        let r = rule(PolicyMode::Managed, None, None);
         let decision = decide(&r, &score(0.9), t(12, 0), None, now(), Duration::ZERO);
-        assert!(matches!(decision, PolicyDecision::Suggest { .. }));
+        assert!(matches!(decision, PolicyDecision::Managed { .. }));
     }
 }

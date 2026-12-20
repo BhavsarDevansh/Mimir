@@ -116,25 +116,33 @@ pub struct RuleEvidence {
 }
 
 /// What the policy is allowed to do.
+///
+/// Legacy names from earlier versions (`ignore`, `notify`, `suggest`) are
+/// still accepted when parsing rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyMode {
-    /// Do nothing (rule is effectively muted).
-    Ignore,
-    /// Draft and deliver automatically.
-    Notify,
-    /// Draft and put in the user's inbox for approval.
+    /// Mimir never acts on this rule; the decision is still audited.
+    #[serde(alias = "ignore")]
+    Prohibited,
+    /// Mimir may proceed without asking for safe outcomes (notifications,
+    /// email drafts, internal reminders). Consequential deliveries are still
+    /// routed through the inbox unless autonomous side effects are enabled.
+    #[serde(alias = "notify")]
+    Autonomous,
+    /// Mimir prepares the outcome and waits for the user's approval.
     #[default]
-    Suggest,
+    #[serde(alias = "suggest")]
+    Managed,
 }
 
 impl PolicyMode {
     /// Lowercase wire value.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Ignore => "ignore",
-            Self::Notify => "notify",
-            Self::Suggest => "suggest",
+            Self::Prohibited => "prohibited",
+            Self::Autonomous => "autonomous",
+            Self::Managed => "managed",
         }
     }
 }
@@ -145,11 +153,34 @@ impl PolicyMode {
 pub struct RulePolicy {
     /// What may happen without asking.
     pub mode: PolicyMode,
-    /// Quiet hours (`HH:MM-HH:MM`, local time) during which auto-notify
-    /// downgrades to a queued suggestion.
+    /// Quiet hours (`HH:MM-HH:MM`, local time) during which `autonomous`
+    /// downgrades to `managed`.
     pub quiet_hours: Option<String>,
     /// Minimum deterministic score (0.0–1.0); below it the rule is ignored.
     pub min_score: Option<f64>,
+}
+
+/// A deterministic context pack source gathered in Rust before the LLM drafts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContextSource {
+    /// Calendar events around the trigger's anchor instant, from Mimir's
+    /// ledger (recurring series expanded), with overlapping events flagged.
+    CalendarWindow {
+        /// How far before the anchor to include (default `6h`).
+        #[serde(default)]
+        before: Option<String>,
+        /// How far after the anchor to include (default `24h`).
+        #[serde(default)]
+        after: Option<String>,
+    },
+    /// Current weather at a location (template; defaults to the trigger's
+    /// event location). Requires a wired context provider.
+    Weather {
+        /// Location template (defaults to the trigger's event location).
+        #[serde(default)]
+        location: Option<String>,
+    },
 }
 
 /// What a rule does when policy allows.
@@ -244,6 +275,9 @@ pub struct Rule {
     /// Evidence to gather.
     #[serde(default)]
     pub evidence: Option<RuleEvidence>,
+    /// Deterministic context packs handed to the agent before it drafts.
+    #[serde(default)]
+    pub context: Vec<ContextSource>,
     /// Policy.
     #[serde(default)]
     pub policy: RulePolicy,
@@ -314,6 +348,29 @@ impl Rule {
                         self.name
                     )));
                 }
+            }
+        }
+        for source in &self.context {
+            match source {
+                ContextSource::CalendarWindow { before, after } => {
+                    if let Some(before) = before {
+                        parse_duration(before).map_err(|e| {
+                            AgencyError::Rule(format!(
+                                "rule `{}` has invalid context.before: {e}",
+                                self.name
+                            ))
+                        })?;
+                    }
+                    if let Some(after) = after {
+                        parse_duration(after).map_err(|e| {
+                            AgencyError::Rule(format!(
+                                "rule `{}` has invalid context.after: {e}",
+                                self.name
+                            ))
+                        })?;
+                    }
+                }
+                ContextSource::Weather { .. } => {}
             }
         }
         if let Some(quiet) = &self.policy.quiet_hours {
@@ -666,7 +723,7 @@ notify_title = "Upcoming flight: {{title}}"
             rule.evidence.as_ref().unwrap().budget.as_deref(),
             Some("low")
         );
-        assert_eq!(rule.policy.mode, PolicyMode::Suggest);
+        assert_eq!(rule.policy.mode, PolicyMode::Managed);
         assert_eq!(
             rule.evidence.as_ref().unwrap().mental_model.as_deref(),
             Some("preferences")
@@ -879,6 +936,8 @@ notify_title = "Morning brief — {{date}}"
             "\n[deliver]\ntype = \"home_assistant\"\nservice = \"notify.phone\"\n",
             "\n[deliver]\ntype = \"home_assistant\"\nservice = \"notify.phone\"\ndata = { message = \"{{draft_body}}\" }\n",
             "\n[deliver]\ntype = \"calendar_event\"\ntitle = \"Check {{title}}\"\noffset = \"-24h\"\nduration = \"30m\"\n",
+            "\n[[context]]\ntype = \"calendar_window\"\nbefore = \"2h\"\nafter = \"8h\"\n",
+            "\n[[context]]\ntype = \"weather\"\nlocation = \"{{location}}\"\n",
         ];
         for extra in deliveries {
             let rule = RuleSet::parse_rule(&format!("{SAMPLE_RULE}{extra}")).unwrap();

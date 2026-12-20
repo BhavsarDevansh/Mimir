@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 use mimir_core::Config;
 
+use crate::context_provider::SystemContextProvider;
 use crate::delivery::SystemDeliverer;
 use crate::harness_runner::HarnessRunner;
 use crate::server::{AppState, router, warn_if_unsecured_webhook};
@@ -49,8 +50,12 @@ pub async fn run_daemon(config: Config) -> anyhow::Result<()> {
     }
 
     let agent = Arc::new(
-        HarnessRunner::from_config(&config, memory.clone())
+        HarnessRunner::from_config(&config, memory.clone(), ledger.clone())
             .map_err(|e| anyhow::anyhow!("building the agent runner: {e}"))?,
+    );
+    let context_provider = Arc::new(
+        SystemContextProvider::new()
+            .map_err(|e| anyhow::anyhow!("building the context provider: {e}"))?,
     );
     let notifier: Arc<dyn Notifier> = match config.daemon.notifications {
         mimir_core::config::NotificationMode::System => Arc::new(SystemNotifier),
@@ -59,14 +64,18 @@ pub async fn run_daemon(config: Config) -> anyhow::Result<()> {
     let deliverer: Arc<dyn Deliverer> =
         Arc::new(SystemDeliverer::new(notifier, Arc::new(config.clone())));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let engine = Arc::new(AgencyEngine::new(
-        memory.clone(),
-        ledger,
-        rules,
-        agent,
-        deliverer,
-        clock.clone(),
-    ));
+    let engine = Arc::new(
+        AgencyEngine::new(
+            memory.clone(),
+            ledger,
+            rules,
+            agent,
+            deliverer,
+            clock.clone(),
+        )
+        .with_autonomous_side_effects(config.actions.allow_autonomous_side_effects)
+        .with_context_provider(context_provider),
+    );
 
     let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<Trigger>();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

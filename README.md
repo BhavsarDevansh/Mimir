@@ -8,7 +8,7 @@ Named after the Norse god Mimir, the keeper of wisdom whose severed head preserv
 
 Mimir is being rebuilt around a simple division of labour:
 
-- **Hindsight is memory.** One personal memory bank holds everything Mimir and the other local agents know about the user: facts, observations, mental models, and documents. Mimir never re-implements a knowledge store.
+- **Hindsight is memory.** One personal memory bank holds everything Mimir and the other local agents know about the user: facts, observations, mental models, and documents. Mimir reads it, writes to it, updates and forgets documents as it runs, and never re-implements a knowledge store.
 - **Mimir is agency.** It ingests structured signals (calendar today, scheduled timer rules), subscribes to memory changes, decides whether something deserves attention with deterministic rules and scoring, and acts: a desktop notification, an email draft, a Home Assistant call, a calendar event, a queued suggestion for approval, or a bounded agent run that gathers evidence and writes a brief.
 
 The loop:
@@ -38,7 +38,14 @@ The reactive side — `mimir run "…"` and `mimir chat` — runs the same bound
 
 ## What's next
 
-The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. No roadmap items are queued right now; new steps will be listed here as they are chosen, and `docs/architecture.md` records deliberate simplifications and limits.
+The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The full direction lives in `docs/roadmap.md`; current next steps:
+
+- **Memory curation** — structured remember/update/forget proposals from runs with provenance, plus superseding and forgetting policies alongside Hindsight's own extraction and consolidation.
+- **Internal reminders and tasks** — Mimir's own ledger-backed scheduler (`reminder.due` triggers, snooze, `mimir reminders`, typed `create_reminder`).
+- **Email sense** — IMAP ingestion, an `email_received` trigger, and a typed `email_search` tool for deep dives (e.g. checking whether a visa was obtained).
+- **Learning loop** — per-rule acceptance/rejection history driving auditable cooldown/autonomy adjustments, with Hindsight feedback for preferences.
+- **Delivery outbox and retry** — persisted attempts and backoff for email, Home Assistant and CalDAV deliveries.
+- **Structured LLM proposals** — validated typed proposals (e.g. reminders) routed through policy.
 
 ## Workspace
 
@@ -145,6 +152,7 @@ notifications = "system"        # or "log" for headless machines
 
 [actions]
 # drafts_dir = "…"                # email drafts (default: <data_dir>/drafts)
+# allow_autonomous_side_effects = false  # autonomous rules may call HA/CalDAV without approval
 [actions.home_assistant]
 # base_url = "http://homeassistant.local:8123"
 # token_env = "HOME_ASSISTANT_TOKEN"   # or token = "…"
@@ -164,6 +172,7 @@ Environment overrides: `MIMIR_HINDSIGHT_URL`, `MIMIR_BANK`, `MIMIR_LLM_BASE_URL`
 
 ## Documentation
 
+- `docs/roadmap.md` — design direction, sense and agency roadmaps, memory curation, delivery order.
 - `docs/architecture.md` — how the pieces fit: memory boundary, conventions, engine, ledger, daemon API, webhook verification, harness.
 - `docs/rules.md` — the rule format in full, with templates and policy fields.
 - `docs/cli.md` — every command.

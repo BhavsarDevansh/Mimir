@@ -1,4 +1,5 @@
-//! The builtin tools: time, weather, and the three memory tools.
+//! The builtin tools: time, weather, and the memory tools (recall, reflect,
+//! remember, forget).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,8 @@ pub const TOOL_MEMORY_RECALL: &str = "memory_recall";
 pub const TOOL_MEMORY_REFLECT: &str = "memory_reflect";
 /// Tool name: retain a fact/document into memory.
 pub const TOOL_MEMORY_REMEMBER: &str = "memory_remember";
+/// Forget a memory document by id (opt-in tool).
+pub const TOOL_MEMORY_FORGET: &str = "memory_forget";
 /// Tool name: current UTC time.
 pub const TOOL_GET_CURRENT_TIME: &str = "get_current_time";
 /// Tool name: weather for a location.
@@ -104,33 +107,38 @@ impl Tool for GetWeatherTool {
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let location = required_str(&args, "location")?;
-        let url = format!(
-            "https://wttr.in/{}?format=3",
-            encode_path_segment(&location)
-        );
-        let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, "curl/8.0")
-            .send()
-            .await
-            .map_err(|e| ToolError::Failed(format!("weather request failed: {e}")))?;
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| ToolError::Failed(format!("reading weather response failed: {e}")))?;
-        if !status.is_success() {
-            return Err(ToolError::Failed(format!(
-                "weather service returned HTTP {status}"
-            )));
-        }
-        let summary = body.trim();
-        if summary.is_empty() {
-            return Err(ToolError::Failed("weather service returned no data".into()));
-        }
-        Ok(summary.chars().take(300).collect())
+        fetch_weather_summary(&self.http, &location).await
     }
+}
+
+/// Fetch a compact current-weather/forecast summary for `location` from
+/// wttr.in (bounded to 300 characters).
+pub async fn fetch_weather_summary(
+    http: &reqwest::Client,
+    location: &str,
+) -> Result<String, ToolError> {
+    let url = format!("https://wttr.in/{}?format=3", encode_path_segment(location));
+    let resp = http
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, "curl/8.0")
+        .send()
+        .await
+        .map_err(|e| ToolError::Failed(format!("weather request failed: {e}")))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| ToolError::Failed(format!("reading weather response failed: {e}")))?;
+    if !status.is_success() {
+        return Err(ToolError::Failed(format!(
+            "weather service returned HTTP {status}"
+        )));
+    }
+    let summary = body.trim();
+    if summary.is_empty() {
+        return Err(ToolError::Failed("weather service returned no data".into()));
+    }
+    Ok(summary.chars().take(300).collect())
 }
 
 /// Recall evidence from memory (tag-scoped, optional token budget).
@@ -359,7 +367,7 @@ impl Tool for MemoryRememberTool {
     }
 }
 
-/// The default tool registry: time, weather, and the three memory tools.
+/// The default tool registry: time, weather, and the memory tools.
 pub fn default_registry(memory: Arc<dyn Memory>) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(GetCurrentTimeTool));
@@ -368,8 +376,57 @@ pub fn default_registry(memory: Arc<dyn Memory>) -> ToolRegistry {
     }
     registry.register(Arc::new(MemoryRecallTool::new(Arc::clone(&memory))));
     registry.register(Arc::new(MemoryReflectTool::new(Arc::clone(&memory))));
-    registry.register(Arc::new(MemoryRememberTool::new(memory)));
+    registry.register(Arc::new(MemoryRememberTool::new(Arc::clone(&memory))));
+    registry.register(Arc::new(MemoryForgetTool::new(memory)));
     registry
+}
+
+/// Forget (delete) a memory document by id.
+pub struct MemoryForgetTool {
+    memory: Arc<dyn Memory>,
+}
+
+impl MemoryForgetTool {
+    /// Build the tool over the memory backend.
+    pub fn new(memory: Arc<dyn Memory>) -> Self {
+        Self { memory }
+    }
+}
+
+#[async_trait]
+impl Tool for MemoryForgetTool {
+    fn name(&self) -> &str {
+        TOOL_MEMORY_FORGET
+    }
+
+    fn description(&self) -> &str {
+        "Forget a memory document by its document id (deletes the document and everything derived from it). Use when the user asks to forget something or when a fact is superseded by a replacement document."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "document_id": { "type": "string", "description": "The document id to forget, e.g. mimir:calendar:default:uid-1." }
+            },
+            "required": ["document_id"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let document_id = required_str(&args, "document_id")?;
+        if document_id.starts_with("mimir:feedback:") {
+            return Err(ToolError::Failed(
+                "refusing to forget feedback documents".into(),
+            ));
+        }
+        self.memory
+            .delete_document(&document_id)
+            .await
+            .map_err(|e| ToolError::Failed(e.to_string()))?;
+        Ok(format!("Forgot document {document_id}."))
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +493,27 @@ mod tests {
         let tool = MemoryRememberTool::new(mem);
         let err = tool.call(json!({"content": "  "})).await.unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
+    }
+
+    #[tokio::test]
+    async fn forget_tool_deletes_documents_but_refuses_feedback() {
+        let mem = Arc::new(FakeMemory::new());
+        mem.retain(RetainDoc::new("mimir:test:1").text("a fact"))
+            .await
+            .unwrap();
+        let tool = MemoryForgetTool::new(mem.clone());
+        let out = tool
+            .call(json!({"document_id": "mimir:test:1"}))
+            .await
+            .unwrap();
+        assert!(out.contains("Forgot document mimir:test:1"));
+        assert_eq!(mem.document_count(), 0);
+
+        let refused = tool
+            .call(json!({"document_id": "mimir:feedback:approval-1"}))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("refusing"), "{refused}");
     }
 
     #[test]

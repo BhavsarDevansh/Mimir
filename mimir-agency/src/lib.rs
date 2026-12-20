@@ -27,6 +27,7 @@
 
 pub mod actions;
 pub mod clock;
+pub mod context;
 pub mod engine;
 pub mod error;
 pub mod event;
@@ -45,6 +46,7 @@ pub use actions::{
     NotifyOnly, RecordingDeliverer, RecordingNotifier, SystemNotifier,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
+pub use context::{ContextBlock, ContextProvider, NoopContextProvider};
 pub use engine::{AgencyEngine, DecisionOutcome, DryRunReport};
 pub use error::AgencyError;
 pub use event::{
@@ -52,7 +54,7 @@ pub use event::{
 };
 pub use ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger, Pruned, RetentionPolicy};
 pub use policy::{PolicyDecision, QuietHours};
-pub use rule::{Rule, RuleDeliver, RuleSet};
+pub use rule::{ContextSource, Rule, RuleDeliver, RuleSet};
 pub use schedule::Schedule;
 pub use scheduler::{due_event_triggers, due_timer_triggers, upcoming_event_trigger};
 pub use scoring::Score;

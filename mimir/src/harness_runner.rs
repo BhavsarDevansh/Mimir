@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mimir_agency::{AgencyError, AgentRunOutput, AgentRunRequest, AgentRunner};
+use mimir_agency::{AgencyError, AgentRunOutput, AgentRunRequest, AgentRunner, Ledger};
 use mimir_core::config::Config;
 use mimir_core::harness::{
     DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig, HarnessEvent, HarnessRequest, default_tool_names,
@@ -14,6 +14,8 @@ use mimir_core::tools::ToolRegistry;
 use mimir_core::tools::builtins::default_registry;
 use mimir_memory::Memory;
 
+use crate::tools::{CalendarSearchTool, TOOL_CALENDAR_SEARCH};
+
 /// Runs bounded agent harnesses for daemon-triggered rules.
 pub struct HarnessRunner {
     llm: Arc<LlmClient>,
@@ -22,11 +24,17 @@ pub struct HarnessRunner {
 }
 
 impl HarnessRunner {
-    /// Build the runner from daemon config and the memory backend.
-    pub fn from_config(config: &Config, memory: Arc<dyn Memory>) -> Result<Self, AgencyError> {
+    /// Build the runner from daemon config, the memory backend, and the
+    /// operational ledger (for the typed `calendar_search` tool).
+    pub fn from_config(
+        config: &Config,
+        memory: Arc<dyn Memory>,
+        ledger: Ledger,
+    ) -> Result<Self, AgencyError> {
         let llm = LlmClient::new(&config.llm)
             .map_err(|e| AgencyError::Agent(format!("LLM client init failed: {e}")))?;
-        let tools = default_registry(memory);
+        let mut tools = default_registry(memory);
+        tools.register(Arc::new(CalendarSearchTool::new(ledger)));
         let harness_config = HarnessConfig {
             max_rounds: config.agent.max_rounds,
             max_seconds: config.agent.max_seconds,
@@ -49,7 +57,9 @@ impl HarnessRunner {
 impl AgentRunner for HarnessRunner {
     async fn run(&self, request: AgentRunRequest) -> Result<AgentRunOutput, AgencyError> {
         let tool_names = if request.tools.is_empty() {
-            default_tool_names()
+            let mut names = default_tool_names();
+            names.push(TOOL_CALENDAR_SEARCH.to_string());
+            names
         } else {
             request.tools.clone()
         };
@@ -78,6 +88,9 @@ impl AgentRunner for HarnessRunner {
         for evidence in &request.evidence {
             let kind = evidence.fact_type.as_deref().unwrap_or("memory");
             context.push(format!("[{kind}] {}", evidence.text));
+        }
+        for block in &request.context {
+            context.push(format!("[context:{}] {}", block.source, block.text));
         }
 
         let harness = Harness::new(
@@ -123,5 +136,96 @@ impl AgentRunner for HarnessRunner {
             text: outcome.text,
             tool_calls: outcome.tool_invocations.len(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mimir_agency::{ContextBlock, EventUpcoming, Trigger, TriggerKind, TriggerPayload};
+    use mimir_core::config::Config;
+    use mimir_memory::{FakeMemory, RetainDoc};
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn harness_passes_context_packs_and_registers_calendar_search() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "ok" }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut config = Config::default();
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "test-key".into();
+        let memory: Arc<dyn Memory> = Arc::new(FakeMemory::new());
+        memory
+            .retain(RetainDoc::new("mimir:test:1").text("prefers aisle seats"))
+            .await
+            .unwrap();
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let runner = HarnessRunner::from_config(&config, memory, ledger).unwrap();
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let trigger = Trigger::new(
+            TriggerKind::Connector,
+            "event.upcoming:test",
+            now,
+            vec![],
+            TriggerPayload::EventUpcoming(EventUpcoming {
+                event_id: "calendar:default:uid-1".into(),
+                title: "Flight NZ123".into(),
+                starts_at: now,
+                ends_at: None,
+                location: None,
+                event_kind: "flight".into(),
+                attendees: vec![],
+                document_id: None,
+            }),
+        );
+        let output = runner
+            .run(AgentRunRequest {
+                rule_name: "flight.prep".into(),
+                goal: "Write a brief.".into(),
+                trigger,
+                evidence: vec![],
+                mental_model: None,
+                context: vec![ContextBlock {
+                    source: "calendar_window".into(),
+                    text: "Calendar from ...: Dentist at 09:30".into(),
+                }],
+                tools: vec![],
+                max_turns: Some(1),
+                max_seconds: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.text, "ok");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(
+            body.contains("[context:calendar_window]"),
+            "context pack missing from request: {body}"
+        );
+        assert!(
+            body.contains("Dentist at 09:30"),
+            "context text missing from request: {body}"
+        );
+        assert!(
+            body.contains("\"calendar_search\""),
+            "calendar_search tool missing from request: {body}"
+        );
     }
 }

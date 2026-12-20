@@ -6,14 +6,14 @@ Orientation for contributors and agents working on the current codebase (post-re
 
 A local daemon + CLI that integrates Hindsight as its memory and acts on that memory. Hindsight owns storage, extraction, consolidation, recall, reflect, mental models, and documents. Mimir owns ingestion adaptation, triggers, rules, scoring, policy, action execution, approvals, audit, and feedback.
 
-Read `docs/architecture.md` first for the design; `docs/rules.md` and `docs/cli.md` are reference material.
+Read `docs/architecture.md` first for the design, `docs/roadmap.md` for the direction and next slices, and `docs/rules.md` / `docs/cli.md` as reference material.
 
 ## Workspace layout
 
-- `mimir/` — binary crate: clap CLI (`cli.rs`, `commands.rs`), daemon (`daemon.rs`), loopback HTTP API (`server.rs`), typed daemon client (`client.rs`), delivery transports (`delivery.rs`), harness bridge (`harness_runner.rs`), ICS import helper (`calendar_import.rs`), end-to-end test (`tests/slice0_e2e.rs`).
+- `mimir/` — binary crate: clap CLI (`cli.rs`, `commands.rs`), daemon (`daemon.rs`), loopback HTTP API (`server.rs`), typed daemon client (`client.rs`), delivery transports (`delivery.rs`), external context provider (`context_provider.rs`), ledger-backed tools (`tools.rs`), harness bridge (`harness_runner.rs`), ICS import helper (`calendar_import.rs`), end-to-end test (`tests/slice0_e2e.rs`).
 - `mimir-core/` — `config.rs` (config + env overrides + example TOML), `llm.rs` (OpenAI-compatible client), `harness.rs` (bounded tool loop), `tools/` (trait, registry, builtin tools).
 - `mimir-memory/` — `types.rs` (Mimir-owned memory types + validation), `conventions.rs` (document-id and namespaced tag helpers), `memory.rs` (`Memory` trait), `hindsight.rs` (REST adapter), `fake.rs` (in-memory double).
-- `mimir-agency/` — `trigger.rs`, `event.rs`, `rule.rs`, `schedule.rs`, `scoring.rs`, `policy.rs`, `ledger.rs`, `engine.rs`, `actions.rs`, `feedback.rs`, `scheduler.rs`, `webhook.rs`, `clock.rs`, `error.rs`.
+- `mimir-agency/` — `trigger.rs`, `event.rs`, `rule.rs`, `schedule.rs`, `context.rs`, `scoring.rs`, `policy.rs`, `ledger.rs`, `engine.rs`, `actions.rs`, `feedback.rs`, `scheduler.rs`, `webhook.rs`, `clock.rs`, `error.rs`.
 - `mimir-calendar/` — `ical.rs` (VEVENT parsing, UTC/TZID resolution), `caldav/` (CalDAV client, XML parsing).
 
 ## Standing rules
@@ -28,9 +28,11 @@ Read `docs/architecture.md` first for the design; `docs/rules.md` and `docs/cli.
 
 ## Data flow in one line
 
-calendar `.ics` → typed `CalendarEvent` + Hindsight document (same stable id) → scheduler emits `event.upcoming` trigger → matching rule gathers evidence (`recall` + `mental_model`) → deterministic score → policy (`suggest` default; quiet-hours downgrade) → `agent_run` or `notify` draft → inbox approval → delivery → feedback document retained → Hindsight consolidation learns preferences.
+calendar `.ics` → typed `CalendarEvent` + Hindsight document (same stable id) → scheduler emits `event.upcoming` trigger → matching rule gathers evidence (`recall` + `mental_model`) and Rust context packs (`calendar_window`, `weather`) → deterministic score → policy (`managed` default; `autonomous` downgraded in quiet hours or for consequential deliveries; `prohibited`) → `agent_run` or `notify` draft → inbox approval (or safe autonomous delivery) → typed delivery → feedback document retained → Hindsight consolidation learns preferences.
 
 ## Known follow-ups
+
+The current direction and delivery order live in `docs/roadmap.md` (memory curation, internal reminders, email sense, learning loop, delivery outbox, structured LLM proposals).
 
 - Richer webhook-driven standing rules (currently tag-subscription `memory_changed`).
 - Hindsight reranker tuning for faster recall (locally: per-budget candidate caps 50/100/300, 4 ONNX threads, 256-token pairs, int8 quantized MiniLM-L-6 — recall now ~1.5–3 s; the harness also caps repeated tool calls at 3 and bounds every run with `max_seconds`).

@@ -15,7 +15,7 @@ recall_tags = ["dom:travel"]
 mental_model = "preferences"
 
 [policy]
-mode = "suggest"
+mode = "managed"
 
 [action]
 type = "agent_run"

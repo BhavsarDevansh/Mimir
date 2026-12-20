@@ -30,6 +30,7 @@ use crate::calendar_import::events_from_ical;
 use crate::cli::{CalendarCommand, Cli, Commands, HooksCommand, MemoryCommand, RulesCommand};
 use crate::client::DaemonClient;
 use crate::harness_runner::HarnessRunner;
+use crate::tools::{CalendarSearchTool, TOOL_CALENDAR_SEARCH};
 
 /// The Hindsight webhook events Mimir subscribes to when registering.
 pub const DEFAULT_WEBHOOK_EVENTS: [&str; 3] = [
@@ -58,7 +59,7 @@ mental_model = "preferences"
 max_tokens = 1000
 
 [policy]
-mode = "suggest"
+mode = "managed"
 quiet_hours = "22:00-07:00"
 
 [action]
@@ -108,13 +109,23 @@ fn parse_tags(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-fn build_harness(config: &Config, memory: Arc<dyn Memory>, progress: bool) -> Result<Harness> {
+async fn build_harness(
+    config: &Config,
+    memory: Arc<dyn Memory>,
+    progress: bool,
+) -> Result<Harness> {
     let llm = Arc::new(LlmClient::new(&config.llm).context("building the LLM client")?);
-    // The free-form harness uses the fast default tool set (memory_reflect is
-    // an opt-in tool for rules that explicitly ask for it, since Hindsight's
-    // reflect agent can take minutes).
-    let full = default_registry(memory);
-    let tools = Arc::new(full.subset(&default_tool_names()));
+    // The free-form harness uses the fast default tool set (memory_reflect and
+    // memory_forget are opt-in, since reflect can take minutes and forget is
+    // destructive) plus the ledger-backed calendar search.
+    let mut full = default_registry(memory);
+    let ledger = Ledger::open(&config.ledger_path())
+        .await
+        .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
+    full.register(Arc::new(CalendarSearchTool::new(ledger)));
+    let mut names = default_tool_names();
+    names.push(TOOL_CALENDAR_SEARCH.to_string());
+    let tools = Arc::new(full.subset(&names));
     let harness = Harness::new(
         llm,
         tools,
@@ -405,7 +416,7 @@ async fn cmd_run(
 ) -> Result<()> {
     let (config, _) = load_config(config_arg)?;
     let memory = memory_from_config(&config)?;
-    let harness = build_harness(&config, memory.clone(), true)?;
+    let harness = build_harness(&config, memory.clone(), true).await?;
     let mut context_blocks = context;
     if let Some(pref) = preference_context(&memory).await {
         context_blocks.insert(0, pref);
@@ -436,7 +447,7 @@ async fn cmd_run(
 async fn cmd_chat(config_arg: Option<&PathBuf>, no_remember: bool) -> Result<()> {
     let (config, _) = load_config(config_arg)?;
     let memory = memory_from_config(&config)?;
-    let harness = build_harness(&config, memory.clone(), true)?;
+    let harness = build_harness(&config, memory.clone(), true).await?;
     let session_id = Uuid::new_v4().to_string();
     let mut turn: u32 = 0;
     println!("Mimir chat — type a message, `exit` or EOF to quit.");
@@ -725,11 +736,16 @@ async fn cmd_rules(config_arg: Option<&PathBuf>, command: Option<RulesCommand>) 
                 .await
                 .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
             let agent = Arc::new(
-                HarnessRunner::from_config(&config, memory.clone())
+                HarnessRunner::from_config(&config, memory.clone(), ledger.clone())
                     .map_err(|e| anyhow::anyhow!("building the agent runner: {e}"))?,
             );
             let deliverer: Arc<dyn Deliverer> = Arc::new(NotifyOnly(Arc::new(LogNotifier)));
-            let engine = AgencyEngine::new(memory, ledger, set, agent, deliverer, Arc::new(clock));
+            let provider = Arc::new(
+                crate::context_provider::SystemContextProvider::new()
+                    .map_err(|e| anyhow::anyhow!("building the context provider: {e}"))?,
+            );
+            let engine = AgencyEngine::new(memory, ledger, set, agent, deliverer, Arc::new(clock))
+                .with_context_provider(provider);
             let report = engine.dry_run(&rule, &trigger, !no_agent).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -848,6 +864,21 @@ async fn cmd_memory(config_arg: Option<&PathBuf>, command: MemoryCommand) -> Res
                         ""
                     }
                 );
+            }
+            Ok(())
+        }
+        MemoryCommand::Forget { document_id, json } => {
+            memory
+                .delete_document(&document_id)
+                .await
+                .context("forgetting the document")?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"forgot": document_id}))?
+                );
+            } else {
+                println!("Forgot {document_id}.");
             }
             Ok(())
         }

@@ -12,7 +12,7 @@ recall_query = "What did I work on, plan or learn this week?"
 mental_model = "preferences"
 
 [policy]
-mode = "suggest"
+mode = "managed"
 
 [action]
 type = "agent_run"

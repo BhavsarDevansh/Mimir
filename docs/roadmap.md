@@ -1,0 +1,51 @@
+# Roadmap and design direction
+
+Mimir is a local Rust daemon that remembers and acts. It uses **Hindsight** as its memory and knowledge system (read and write), **an LLM** as its intelligent core, and **SQLite** for operational state. The Rust host owns triggers, rules, context gathering, scoring, policy, approvals, execution and audit. The LLM is a capability behind narrow typed interfaces — it drafts prose, interprets fuzzy input into Rust-validated types, and may call a small set of typed Rust tools; it never owns state, permissions or side effects.
+
+Two principles guide what gets built:
+
+- **Rust first, LLM as the intelligent core.** When a workflow needs the model (writing a brief, reading intent, spotting something non-obvious), the LLM does that step inside a box. Whenever a pattern repeats, it graduates into deterministic Rust code. Capabilities are typed Rust modules and tools with validation and bounds — not a generic bridge (no MCP for calendar or system access).
+- **Hindsight is read-write.** Mimir both reads memory and curates it as it runs: retaining new facts, updating/replacing documents, and forgetting documents that are wrong or no longer wanted. Mimir implements only what Hindsight does not do well enough; knowledge features stay in Hindsight.
+
+## Current state
+
+- **Memory:** Hindsight (`Memory` trait: retain / recall / reflect / mental model / delete). Documents use stable ids and namespaced tags; feedback documents close the approval loop. Mimir can write (`memory_remember`, event/feedback documents), replace (same document id), and forget (`mimir memory forget`, opt-in `memory_forget` tool).
+- **Senses:** calendar `.ics` import, CalDAV sync (incremental, deletions, cancellations), recurring events (bounded TZID-aware RRULE expansion with EXDATE/RECURRENCE-ID overrides), timer rules, Hindsight webhooks.
+- **Agency:** TOML rules (`event_upcoming`, `timer`, `memory_changed`), evidence via Hindsight recall + mental models, deterministic context packs (`calendar_window`, `weather`), deterministic score, policy (`managed` / `autonomous` / `prohibited`, quiet hours, cooldowns, min score), bounded agent harness, concurrent worker.
+- **Hands:** notification, email draft file, Home Assistant service call, CalDAV event creation; consequential deliveries need approval unless `actions.allow_autonomous_side_effects` is enabled.
+- **Tools:** typed Rust tools — `memory_recall`, `memory_reflect` (opt-in), `memory_remember`, `memory_forget` (opt-in), `get_current_time`, `get_weather`, `calendar_search` (ledger-backed).
+- **Operations:** ledger migrations + pruning, `mimir rules test` dry-run, `mimir init` with generated webhook secret, example rules, doctor/status/inbox/approvals.
+
+## Senses roadmap
+
+| Sense | State | Next |
+|---|---|---|
+| Calendar (`.ics`, CalDAV, recurring) | Done | Further calendar work only as needed (alarms, conflicts are already used by context packs) |
+| Internal reminders / tasks | Planned | Mimir-owned scheduler: reminders/tasks in the ledger with due times, snooze, provenance; `reminder.due` trigger; typed `create_reminder` action/proposal; CLI `mimir reminders`; optional later CalDAV sync |
+| Email (IMAP) | Planned | Deterministic fetch/parse, `email_received` trigger (sender/subject/labels), typed `email_search` tool for deep dives (e.g. "has the user got a visa?"), selective retention into Hindsight rather than ingesting every mail |
+| Contacts, files/documents, feeds/RSS, finance/orders, health | Later | Each added as a deterministic Rust parser with its own typed trigger and tests |
+
+## Agency roadmap
+
+1. **Context packs (done, extend as needed):** Rust gathers facts before the agent runs — calendar windows with conflict flags, weather — injected into the prompt and recorded in the decision. Future packs: reminders due, email threads, travel advisories (when a source is chosen).
+2. **Typed tools (done, extend):** `calendar_search` over the ledger; `email_search` with the email sense; more read-only tools only where model-chosen lookups help. Every tool is typed, bounded and audited.
+3. **Memory curation:** structured proposals from runs (`remember` / `update` / `forget`) validated by Rust and routed through policy/approval; provenance and source tags on every document; automatic forgetting/superseding policies (e.g. deleting a calendar event deletes its document; superseded facts replace the same document id); Hindsight's own extraction/consolidation/mental models/directives carry fuzzy knowledge.
+4. **Internal reminders:** see senses table; also the foundation for "remind me when tickets go on sale in 3 days" from an email.
+5. **Learning loop:** per-rule outcome counters (suggested / accepted / rejected / ignored); auditable adaptive policy in Rust — e.g. rejection streaks stretch cooldowns or downgrade autonomy, acceptance streaks suggest promotion; `mimir rules stats`; Hindsight feedback documents continue to feed preference learning.
+6. **Structured LLM proposals:** the model may return typed proposals (e.g. `create_reminder`, `search_email`) alongside its text; Rust validates and routes them through policy.
+7. **Delivery reliability:** persisted outbox with retry/backoff for email/Home Assistant/CalDAV, `mimir retry <approval-id>`, failures surfaced in status/doctor.
+
+## Delivery order
+
+1. **Slice 1 (current):** policy rename to `autonomous` / `managed` / `prohibited` with consequential-delivery guardrails; context-pack framework (`calendar_window`, `weather`); typed `calendar_search` tool; memory write/forget basics (`mimir memory forget`, opt-in `memory_forget`).
+2. **Slice 2:** structured memory proposals (remember/update/forget with provenance) and memory curation policy; then internal reminders + `reminder.due` trigger + `create_reminder`.
+3. **Slice 3:** IMAP email sense, `email_received` trigger and `email_search` tool.
+4. **Slice 4:** learning loop and delivery outbox/retry.
+
+## Deliberate limits
+
+- No generic MCP bridge: integrations are typed Rust modules with explicit bounds; the calendar is read from Mimir's ledger, not fetched by the model.
+- LLM output is never trusted for control flow: context packs, scoring, policy, approvals and delivery are Rust decisions; LLM prose is drafted from gathered facts.
+- Email is drafted to disk, not sent; Home Assistant and CalDAV calls are single-shot until the delivery outbox exists.
+- Recurrence expansion covers the documented RRULE subset and falls back to the single master occurrence otherwise.
+- The ledger holds operational state only; knowledge lives in Hindsight.

@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use mimir_memory::{Evidence, MentalModel};
 use serde::{Deserialize, Serialize};
 
+use crate::context::ContextBlock;
 use crate::error::AgencyError;
 use crate::trigger::Trigger;
 
@@ -64,6 +65,20 @@ impl DeliverAction {
             Self::EmailDraft { .. } => "email_draft",
             Self::CalendarEvent { .. } => "calendar_event",
             Self::HomeAssistant { .. } => "home_assistant",
+        }
+    }
+
+    /// Whether the delivery changes something outside Mimir and therefore
+    /// requires the user's approval in an `autonomous` rule unless autonomous
+    /// side effects are explicitly enabled.
+    ///
+    /// Notifications, email draft files and future internal reminders are
+    /// safe; Home Assistant service calls and CalDAV event creation are
+    /// consequential.
+    pub fn is_consequential(&self) -> bool {
+        match self {
+            Self::Notify { .. } | Self::EmailDraft { .. } => false,
+            Self::CalendarEvent { .. } | Self::HomeAssistant { .. } => true,
         }
     }
 }
@@ -204,6 +219,8 @@ pub struct AgentRunRequest {
     pub evidence: Vec<Evidence>,
     /// The preference mental model, if the rule requested one.
     pub mental_model: Option<MentalModel>,
+    /// Deterministic context packs gathered in Rust for this run.
+    pub context: Vec<ContextBlock>,
     /// Tool names the run may use.
     pub tools: Vec<String>,
     /// Round budget override.

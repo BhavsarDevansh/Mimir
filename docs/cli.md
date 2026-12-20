@@ -35,7 +35,7 @@ Both work without the daemon; they need only the config and Hindsight.
 |---|---|
 | `mimir rules list [--json]` | List loaded rules with enabled state, policy mode, trigger, and action. |
 | `mimir rules show <name>` | Print one rule as TOML. |
-| `mimir rules test <name> [--trigger file.json\|-] [--no-agent] [--json]` | Preview what the rule would do for a trigger (evidence, score, policy, draft, delivery target) without writing the ledger, queueing approvals, running the deliverer, or retaining feedback. Timer rules use the current time when `--trigger` is omitted; `--no-agent` skips the LLM and shows the rendered goal. |
+| `mimir rules test <name> [--trigger file.json\|-] [--no-agent] [--json]` | Preview what the rule would do for a trigger (evidence, context packs, score, policy, draft, delivery target) without writing the ledger, queueing approvals, running the deliverer, or retaining feedback. Timer rules use the current time when `--trigger` is omitted; `--no-agent` skips the LLM and shows the rendered goal. |
 
 ## Memory
 
@@ -43,7 +43,8 @@ Both work without the daemon; they need only the config and Hindsight.
 |---|---|
 | `mimir memory recall <query> [--tags a,b] [--max-tokens N] [--json]` | Recall evidence from Hindsight. |
 | `mimir memory reflect <query> [--tags a,b] [--json]` | Ask Hindsight to synthesize an answer. |
-| `mimir memory remember <content> [--tags a,b] [--document-id id] [--context text] [--wait] [--json]` | Retain a document (default id `mimir:harness:<uuid>`, tag `src:mimir`). `--wait` waits for extraction. |
+| `mimir memory remember <content> [--tags a,b] [--document-id id] [--context text] [--wait] [--json]` | Retain a document (default id `mimir:harness:<uuid>`, tag `src:mimir`). Reusing a `--document-id` replaces it; `--wait` waits for extraction. |
+| `mimir memory forget <document-id> [--json]` | Delete a document and everything derived from it (idempotent). |
 
 ## Hooks and diagnostics
 

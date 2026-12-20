@@ -82,7 +82,7 @@ Drop a `.toml` file into your rules directory and restart the daemon (or run `mi
 
 Two good habits:
 
-- Start with `mode = "suggest"`. Promote to `notify` once you trust it.
+- Start with `mode = "managed"`. Promote to `autonomous` once you trust it — safe outcomes like notifications and email drafts then run without asking, while consequential deliveries (Home Assistant calls, calendar writes) still come to the inbox for approval unless you explicitly enable autonomous side effects.
 - Set a `cooldown` and, for `notify`, `quiet_hours` (e.g. `"22:00-07:00"`).
 
 Before letting a new rule run against real triggers, preview it with `mimir rules test <rule-name>` (timer rules work immediately; other rules take `--trigger trigger.json`; add `--no-agent` to skip the LLM). More ready-to-copy rules are in `examples/rules/` in the repository.
@@ -100,7 +100,7 @@ schedule = "weekdays 08:00"
 recall_query = "What do I know about today's plans and my preferences?"
 mental_model = "preferences"
 [policy]
-mode = "suggest"
+mode = "managed"
 [action]
 type = "agent_run"
 goal = "Write a short brief for {{date}}."
@@ -122,7 +122,7 @@ By default a rule's suggestion becomes a desktop notification when you approve i
 
 ## Memory hygiene
 
-Because one bank is shared, Mimir is strict about what it writes: prose that reads like a sentence about you or your world goes into the fact content; ids, rule names and event types go into metadata. If you write memory yourself with `mimir memory remember`, write it the same way.
+Because one bank is shared, Mimir is strict about what it writes: prose that reads like a sentence about you or your world goes into the fact content; ids, rule names and event types go into metadata. If you write memory yourself with `mimir memory remember`, write it the same way. Mimir treats memory as read-write: it remembers things, replaces documents with the same id when facts change (re-importing a calendar event, or `memory_remember` with an existing document id), and forgets documents it no longer needs or the user asks it to drop (`mimir memory forget <document-id>`).
 
 ## Privacy and safety
 

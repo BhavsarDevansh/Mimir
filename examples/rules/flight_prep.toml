@@ -16,7 +16,7 @@ mental_model = "preferences"
 max_tokens = 1000
 
 [policy]
-mode = "suggest"
+mode = "managed"
 quiet_hours = "22:00-07:00"
 
 [action]

@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::actions::{AgentRunRequest, AgentRunner, DeliverAction, Deliverer};
 use crate::clock::Clock;
+use crate::context::{ContextBlock, ContextProvider, NoopContextProvider, gather_context};
 use crate::error::AgencyError;
 use crate::feedback::{approval_feedback_doc, delivered_feedback_doc};
 use crate::ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger};
@@ -27,7 +28,7 @@ use crate::rule::{
     render_value_templates, template_vars,
 };
 use crate::scoring::{self, Score};
-use crate::trigger::{Trigger, TriggerPayload};
+use crate::trigger::Trigger;
 
 /// The outcome of evaluating one rule against one trigger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -96,7 +97,7 @@ pub struct DryRunReport {
     /// Whether the trigger matched the rule's selector.
     pub matched: bool,
     /// Outcome: `disabled`, `not_matched`, `skipped_cooldown`, `ignored`,
-    /// `would_suggest`, `would_notify`, or `failed`.
+    /// `prohibited`, `would_manage`, `would_autonomous`, or `failed`.
     pub outcome: String,
     /// Human-readable explanation.
     pub reason: String,
@@ -107,6 +108,9 @@ pub struct DryRunReport {
     pub evidence: Vec<Evidence>,
     /// Whether a mental model was available.
     pub has_mental_model: bool,
+    /// Deterministic context packs gathered for the rule.
+    #[serde(default)]
+    pub context: Vec<ContextBlock>,
     /// Draft title, when a draft was produced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -136,6 +140,11 @@ pub struct AgencyEngine {
     rule_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Approval ids currently being approved or rejected by this process.
     approvals_in_flight: Mutex<HashSet<String>>,
+    /// Whether `autonomous` rules may run consequential deliveries without
+    /// approval (default false; set from `actions.allow_autonomous_side_effects`).
+    allow_autonomous_side_effects: bool,
+    /// External context providers (weather, …).
+    context_provider: Arc<dyn ContextProvider>,
 }
 
 impl AgencyEngine {
@@ -157,7 +166,23 @@ impl AgencyEngine {
             clock,
             rule_locks: Mutex::new(HashMap::new()),
             approvals_in_flight: Mutex::new(HashSet::new()),
+            allow_autonomous_side_effects: false,
+            context_provider: Arc::new(NoopContextProvider),
         }
+    }
+
+    /// Install an external context provider (weather, …) for `[context]`
+    /// sources that need it.
+    pub fn with_context_provider(mut self, provider: Arc<dyn ContextProvider>) -> Self {
+        self.context_provider = provider;
+        self
+    }
+
+    /// Configure whether `autonomous` rules may execute consequential
+    /// deliveries without approval (default false).
+    pub fn with_autonomous_side_effects(mut self, allow: bool) -> Self {
+        self.allow_autonomous_side_effects = allow;
+        self
     }
 
     /// The operational ledger.
@@ -258,6 +283,7 @@ impl AgencyEngine {
             score: 0.0,
             evidence: Vec::new(),
             has_mental_model: false,
+            context: Vec::new(),
             title: None,
             body: None,
             deliver: None,
@@ -290,6 +316,16 @@ impl AgencyEngine {
                 return Ok(report);
             }
         };
+        let context = gather_context(
+            &self.ledger,
+            &rule.context,
+            trigger,
+            &rule.name,
+            now,
+            self.context_provider.as_ref(),
+        )
+        .await;
+        report.context = context.clone();
         let score = scoring::score(trigger, now, evidence.len(), mental_model.is_some());
         report.score = score.total;
         report.evidence = evidence.clone();
@@ -297,26 +333,28 @@ impl AgencyEngine {
 
         let local_time = self.clock.local_time();
         let policy_decision = policy::decide(rule, &score, local_time, last_fired, now, cooldown);
-        match policy_decision {
+        let wants_autonomous = match policy_decision {
             PolicyDecision::SkipCooldown => {
                 report.outcome = "skipped_cooldown".into();
                 report.reason = "rule is in cooldown".into();
                 return Ok(report);
             }
-            PolicyDecision::Ignore { reason } => {
-                report.outcome = "ignored".into();
+            PolicyDecision::Prohibited { reason } => {
+                report.outcome = "prohibited".into();
                 report.reason = reason;
                 return Ok(report);
             }
-            PolicyDecision::Suggest { reason } => {
-                report.outcome = "would_suggest".into();
+            PolicyDecision::Managed { reason } => {
+                report.outcome = "would_manage".into();
                 report.reason = reason;
+                false
             }
-            PolicyDecision::Notify => {
-                report.outcome = "would_notify".into();
-                report.reason = "policy mode notify".into();
+            PolicyDecision::Autonomous => {
+                report.outcome = "would_autonomous".into();
+                report.reason = "policy mode autonomous".into();
+                true
             }
-        }
+        };
 
         if let RuleAction::AgentRun {
             goal, notify_title, ..
@@ -336,11 +374,20 @@ impl AgencyEngine {
         }
 
         match self
-            .draft(rule, trigger, &evidence, mental_model.as_ref())
+            .draft(rule, trigger, &evidence, mental_model.as_ref(), &context)
             .await
         {
             Ok((title, body)) => match build_delivery(rule, trigger, &title, &body, now) {
                 Ok(deliver) => {
+                    if wants_autonomous
+                        && deliver.is_consequential()
+                        && !self.allow_autonomous_side_effects
+                    {
+                        report.outcome = "would_manage".into();
+                        report
+                            .reason
+                            .push_str(&format!("; {} delivery requires approval", deliver.kind()));
+                    }
                     report.title = Some(title);
                     report.body = Some(body);
                     report.deliver = Some(deliver);
@@ -376,6 +423,7 @@ impl AgencyEngine {
                 0.0,
                 DecisionOutcome::SkippedCooldown,
                 Vec::new(),
+                Vec::new(),
             ));
         }
 
@@ -393,78 +441,92 @@ impl AgencyEngine {
                     0.0,
                     outcome,
                     Vec::new(),
+                    Vec::new(),
                 ));
             }
         };
 
+        let context = gather_context(
+            &self.ledger,
+            &rule.context,
+            trigger,
+            &rule.name,
+            now,
+            self.context_provider.as_ref(),
+        )
+        .await;
         let score = scoring::score(trigger, now, evidence.len(), mental_model.is_some());
         let local_time = self.clock.local_time();
         let policy_decision = policy::decide(rule, &score, local_time, last_fired, now, cooldown);
 
         let outcome = match policy_decision {
             PolicyDecision::SkipCooldown => DecisionOutcome::SkippedCooldown,
-            PolicyDecision::Ignore { reason } => DecisionOutcome::Ignored { reason },
-            PolicyDecision::Suggest { reason } => {
+            PolicyDecision::Prohibited { reason } => DecisionOutcome::Ignored { reason },
+            decision => {
+                let (wants_autonomous, reason) = match decision {
+                    PolicyDecision::Managed { reason } => (false, reason),
+                    PolicyDecision::Autonomous => (true, "policy mode autonomous".to_string()),
+                    PolicyDecision::SkipCooldown | PolicyDecision::Prohibited { .. } => {
+                        unreachable!("handled above")
+                    }
+                };
                 match self
-                    .draft(rule, trigger, &evidence, mental_model.as_ref())
+                    .draft(rule, trigger, &evidence, mental_model.as_ref(), &context)
                     .await
                 {
                     Ok((title, body)) => match build_delivery(rule, trigger, &title, &body, now) {
                         Ok(deliver) => {
-                            let approval = self
-                                .queue_suggestion(
-                                    &decision_id,
-                                    rule,
-                                    trigger,
-                                    title,
-                                    body,
-                                    deliver,
-                                    &evidence,
-                                    now,
-                                )
-                                .await?;
-                            self.ledger.touch_rule_fired(&rule.name, now).await?;
-                            DecisionOutcome::Suggested {
-                                approval_id: approval.id,
-                                reason,
-                            }
-                        }
-                        Err(e) => DecisionOutcome::Failed {
-                            reason: format!("preparing delivery failed: {e}"),
-                        },
-                    },
-                    Err(e) => DecisionOutcome::Failed {
-                        reason: format!("drafting suggestion failed: {e}"),
-                    },
-                }
-            }
-            PolicyDecision::Notify => {
-                match self
-                    .draft(rule, trigger, &evidence, mental_model.as_ref())
-                    .await
-                {
-                    Ok((title, body)) => match build_delivery(rule, trigger, &title, &body, now) {
-                        Ok(deliver) => {
-                            let kind = deliver.kind();
-                            match self.deliverer.deliver(&deliver).await {
-                                Ok(()) => {
-                                    let doc = delivered_feedback_doc(
-                                        &rule.name,
-                                        &trigger.id,
-                                        kind,
-                                        &title,
-                                        &body,
-                                        now,
-                                    );
-                                    if let Err(e) = self.memory.retain(doc).await {
-                                        warn!(error = %e, "failed to retain delivery feedback");
+                            let consequential = deliver.is_consequential();
+                            let autonomous = wants_autonomous
+                                && (self.allow_autonomous_side_effects || !consequential);
+                            if autonomous {
+                                let kind = deliver.kind();
+                                match self.deliverer.deliver(&deliver).await {
+                                    Ok(()) => {
+                                        let doc = delivered_feedback_doc(
+                                            &rule.name,
+                                            &trigger.id,
+                                            kind,
+                                            &title,
+                                            &body,
+                                            now,
+                                        );
+                                        if let Err(e) = self.memory.retain(doc).await {
+                                            warn!(error = %e, "failed to retain delivery feedback");
+                                        }
+                                        self.ledger.touch_rule_fired(&rule.name, now).await?;
+                                        DecisionOutcome::Notified { title }
                                     }
-                                    self.ledger.touch_rule_fired(&rule.name, now).await?;
-                                    DecisionOutcome::Notified { title }
+                                    Err(e) => DecisionOutcome::Failed {
+                                        reason: e.to_string(),
+                                    },
                                 }
-                                Err(e) => DecisionOutcome::Failed {
-                                    reason: e.to_string(),
-                                },
+                            } else {
+                                let reason = if wants_autonomous && consequential {
+                                    format!(
+                                        "{reason}; {} delivery requires approval",
+                                        deliver.kind()
+                                    )
+                                } else {
+                                    reason
+                                };
+                                let approval = self
+                                    .queue_suggestion(
+                                        &decision_id,
+                                        rule,
+                                        trigger,
+                                        title,
+                                        body,
+                                        deliver,
+                                        &evidence,
+                                        now,
+                                    )
+                                    .await?;
+                                self.ledger.touch_rule_fired(&rule.name, now).await?;
+                                DecisionOutcome::Suggested {
+                                    approval_id: approval.id,
+                                    reason,
+                                }
                             }
                         }
                         Err(e) => DecisionOutcome::Failed {
@@ -472,7 +534,7 @@ impl AgencyEngine {
                         },
                     },
                     Err(e) => DecisionOutcome::Failed {
-                        reason: format!("drafting notification failed: {e}"),
+                        reason: format!("drafting failed: {e}"),
                     },
                 }
             }
@@ -486,6 +548,7 @@ impl AgencyEngine {
             score.total,
             outcome,
             evidence,
+            context,
         ))
     }
 
@@ -530,6 +593,7 @@ impl AgencyEngine {
         trigger: &Trigger,
         evidence: &[Evidence],
         mental_model: Option<&MentalModel>,
+        context: &[ContextBlock],
     ) -> Result<(String, String), AgencyError> {
         let vars = template_vars(trigger, &rule.name);
         match &rule.action {
@@ -551,6 +615,7 @@ impl AgencyEngine {
                     trigger: trigger.clone(),
                     evidence: evidence.to_vec(),
                     mental_model: mental_model.cloned(),
+                    context: context.to_vec(),
                     tools: tools.clone(),
                     max_turns: *max_turns,
                     max_seconds: *max_seconds,
@@ -771,7 +836,7 @@ fn build_delivery(
                     })?
                     .with_timezone(&Utc)
             } else {
-                let base = trigger_anchor(trigger).unwrap_or(now);
+                let base = trigger.anchor().unwrap_or(now);
                 match offset {
                     Some(raw) => {
                         let shift = parse_offset_duration(raw)
@@ -813,15 +878,7 @@ fn build_delivery(
     }
 }
 
-/// The instant a trigger is anchored to for relative calendar offsets.
-fn trigger_anchor(trigger: &Trigger) -> Option<DateTime<Utc>> {
-    match &trigger.payload {
-        TriggerPayload::EventUpcoming(event) => Some(event.starts_at),
-        TriggerPayload::Timer(timer) => Some(timer.scheduled_for.with_timezone(&Utc)),
-        TriggerPayload::MemoryChanged(_) => None,
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn decision_record(
     id: String,
     rule: &Rule,
@@ -830,6 +887,7 @@ fn decision_record(
     score: f64,
     outcome: DecisionOutcome,
     evidence: Vec<Evidence>,
+    context: Vec<ContextBlock>,
 ) -> DecisionRecord {
     DecisionRecord {
         id,
@@ -840,6 +898,7 @@ fn decision_record(
         outcome: outcome.kind().to_string(),
         reason: outcome.reason(),
         evidence,
+        context,
         created_at: now,
     }
 }
@@ -868,6 +927,7 @@ mod tests {
         AgentRunOutput, Deliverer, NotifyOnly, RecordingDeliverer, RecordingNotifier,
     };
     use crate::clock::FixedClock;
+    use crate::event::CalendarEvent;
     use crate::ledger::Ledger;
     use crate::rule::RuleSet;
     use crate::trigger::{EventUpcoming, TriggerKind, TriggerPayload};
@@ -954,6 +1014,23 @@ mode = "notify"
 type = "notify"
 title = "Flight soon: {{title}}"
 body = "Starts {{time}} from {{location}}."
+"#;
+
+    const HA_RULE: &str = r#"
+name = "flight.ha"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Flight soon"
+body = "Leaving for {{location}}"
+[deliver]
+type = "home_assistant"
+service = "notify.phone"
+data = { message = "{{draft_body}}", title = "{{draft_title}}", event = "{{title}}" }
 "#;
 
     fn now() -> DateTime<Utc> {
@@ -1048,7 +1125,7 @@ body = "Starts {{time}} from {{location}}."
         assert_eq!(
             record.reason,
             format!(
-                "policy mode suggest (score {:.2}); approval {}",
+                "policy mode managed (score {:.2}); approval {}",
                 record.score,
                 record.reason.split("approval ").nth(1).unwrap()
             )
@@ -1233,24 +1310,10 @@ to = "me@example.com"
 
     #[tokio::test]
     async fn home_assistant_delivery_renders_data_templates() {
-        const HA_RULE: &str = r#"
-name = "flight.ha"
-[trigger]
-kind = "event_upcoming"
-event_kind = "flight"
-[policy]
-mode = "notify"
-[action]
-type = "notify"
-title = "Flight soon"
-body = "Leaving for {{location}}"
-[deliver]
-type = "home_assistant"
-service = "notify.phone"
-data = { message = "{{draft_body}}", title = "{{draft_title}}", event = "{{title}}" }
-"#;
         let deliverer = Arc::new(RecordingDeliverer::new());
-        let engine = engine_with_deliverer(&[HA_RULE], deliverer.clone()).await;
+        let engine = engine_with_deliverer(&[HA_RULE], deliverer.clone())
+            .await
+            .with_autonomous_side_effects(true);
         let trigger = flight_trigger(5);
         engine.submit_trigger(&trigger).await.unwrap();
         let records = engine.process_trigger(&trigger).await.unwrap();
@@ -1266,6 +1329,44 @@ data = { message = "{{draft_body}}", title = "{{draft_title}}", event = "{{title
                 }),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn autonomous_consequential_delivery_requires_approval_by_default() {
+        let deliverer = Arc::new(RecordingDeliverer::new());
+        let engine = engine_with_deliverer(&[HA_RULE], deliverer.clone()).await;
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "suggested");
+        assert!(
+            records[0].reason.contains("requires approval"),
+            "{}",
+            records[0].reason
+        );
+        assert!(
+            deliverer.actions().is_empty(),
+            "Home Assistant must wait for approval"
+        );
+        let approval = engine.pending_approvals().await.unwrap().remove(0);
+        engine.approve(&approval.id).await.unwrap();
+        assert_eq!(deliverer.actions().len(), 1);
+    }
+
+    #[test]
+    fn policy_modes_accept_new_names_and_legacy_aliases() {
+        for (name, expected) in [
+            ("autonomous", crate::rule::PolicyMode::Autonomous),
+            ("notify", crate::rule::PolicyMode::Autonomous),
+            ("managed", crate::rule::PolicyMode::Managed),
+            ("suggest", crate::rule::PolicyMode::Managed),
+            ("prohibited", crate::rule::PolicyMode::Prohibited),
+            ("ignore", crate::rule::PolicyMode::Prohibited),
+        ] {
+            let rule = RuleSet::parse_rule(&FLIGHT_RULE.replace("suggest", name)).unwrap();
+            assert_eq!(rule.policy.mode, expected, "mode `{name}`");
+            assert_eq!(rule.policy.mode.as_str(), expected.as_str());
+        }
     }
 
     #[tokio::test]
@@ -1341,6 +1442,54 @@ start = "not-a-date"
     }
 
     #[tokio::test]
+    async fn calendar_context_pack_reaches_the_agent_and_the_decision_audit() {
+        let rule_toml = format!(
+            "{FLIGHT_RULE}\n[[context]]\ntype = \"calendar_window\"\nbefore = \"2h\"\nafter = \"8h\"\n"
+        );
+        let fx = fixture(&[rule_toml.as_str()], FakeAgent::new("Bring a raincoat.")).await;
+        let trigger = flight_trigger(5);
+        let dentist = CalendarEvent {
+            id: "calendar:default:dentist".into(),
+            account: "default".into(),
+            source: "calendar:default".into(),
+            key: "dentist".into(),
+            href: None,
+            uid: Some("dentist".into()),
+            title: "Dentist".into(),
+            starts_at: now() + chrono::Duration::hours(4),
+            ends_at: Some(now() + chrono::Duration::hours(5)),
+            location: None,
+            description: None,
+            status: None,
+            recurrence_rule: None,
+            timezone: None,
+            exdates: vec![],
+            overrides: vec![],
+            attendees: vec![],
+            organizer: None,
+            event_kind: crate::event::EventKind::Appointment,
+            document_id: "mimir:calendar:default:dentist".into(),
+        };
+        fx.engine
+            .ledger()
+            .upsert_event(&dentist, now())
+            .await
+            .unwrap();
+
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        let requests = fx.agent.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].context.len(), 1, "{:?}", requests[0].context);
+        assert_eq!(requests[0].context[0].source, "calendar_window");
+        assert!(requests[0].context[0].text.contains("Dentist"));
+
+        assert_eq!(records[0].context, requests[0].context);
+        let stored = fx.engine.ledger().decisions(10).await.unwrap();
+        assert_eq!(stored[0].context, requests[0].context);
+    }
+
+    #[tokio::test]
     async fn dry_run_previews_without_side_effects() {
         let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Bring a raincoat.")).await;
         let rule = RuleSet::parse_rule(FLIGHT_RULE).unwrap();
@@ -1348,7 +1497,7 @@ start = "not-a-date"
 
         let report = fx.engine.dry_run(&rule, &trigger, true).await.unwrap();
         assert!(report.matched);
-        assert_eq!(report.outcome, "would_suggest");
+        assert_eq!(report.outcome, "would_manage");
         assert!(report.score > 0.5, "{}", report.score);
         assert!(!report.evidence.is_empty());
         assert!(report.has_mental_model);
@@ -1385,7 +1534,7 @@ start = "not-a-date"
 
         // --no-agent skips the model and reports the rendered goal instead.
         let report = fx.engine.dry_run(&rule, &trigger, false).await.unwrap();
-        assert_eq!(report.outcome, "would_suggest");
+        assert_eq!(report.outcome, "would_manage");
         assert_eq!(fx.agent.requests().len(), 1);
         let goal = report.goal.as_deref().unwrap();
         assert!(goal.contains("Flight NZ123"), "{goal}");

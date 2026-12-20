@@ -250,6 +250,14 @@ pub enum MemoryCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Forget a memory document (delete it and everything derived from it).
+    Forget {
+        /// The document id, e.g. mimir:calendar:default:uid-1.
+        document_id: String,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `mimir calendar` subcommands.

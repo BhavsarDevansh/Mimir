@@ -5,10 +5,12 @@ mod calendar_import;
 mod cli;
 mod client;
 mod commands;
+mod context_provider;
 mod daemon;
 mod delivery;
 mod harness_runner;
 mod server;
+mod tools;
 
 use clap::Parser;
 

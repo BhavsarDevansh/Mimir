@@ -135,6 +135,16 @@ impl Trigger {
         }
     }
 
+    /// The instant this trigger is anchored to: an upcoming event's start, a
+    /// timer's scheduled slot, or `None` for memory changes.
+    pub fn anchor(&self) -> Option<DateTime<Utc>> {
+        match &self.payload {
+            TriggerPayload::EventUpcoming(event) => Some(event.starts_at),
+            TriggerPayload::Timer(timer) => Some(timer.scheduled_for.with_timezone(&Utc)),
+            TriggerPayload::MemoryChanged(_) => None,
+        }
+    }
+
     /// A one-line human summary of the trigger, used for default recall
     /// queries and logs.
     pub fn summary(&self) -> String {

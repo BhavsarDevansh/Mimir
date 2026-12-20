@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use mimir_agency::{
-    AgencyEngine, Clock, Deliverer, Ledger, Notifier, RuleSet, SystemClock, SystemNotifier,
-    Trigger, due_event_triggers, due_timer_triggers,
+    AgencyEngine, Clock, Deliverer, Ledger, Notifier, RetentionPolicy, RuleSet, SystemClock,
+    SystemNotifier, Trigger, due_event_triggers, due_timer_triggers,
 };
 use mimir_memory::{HindsightMemory, Memory};
 use tokio::sync::{mpsc, watch};
@@ -222,8 +222,25 @@ async fn run_scheduler(
     let lookahead =
         Duration::from_secs(u64::from(config.daemon.calendar_lookahead_hours.max(1)) * 3600);
     let interval = Duration::from_secs(config.daemon.scheduler_interval_secs.max(1));
+    const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+    let mut last_prune: Option<tokio::time::Instant> = None;
     loop {
         let now = clock.now();
+        if last_prune.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
+            match engine.ledger().prune(now, RetentionPolicy::default()).await {
+                Ok(pruned) if pruned.triggers + pruned.webhook_events + pruned.decisions > 0 => {
+                    info!(
+                        triggers = pruned.triggers,
+                        webhook_events = pruned.webhook_events,
+                        decisions = pruned.decisions,
+                        "pruned old ledger history"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => warn!(error = %e, "ledger prune failed"),
+            }
+            last_prune = Some(tokio::time::Instant::now());
+        }
         match due_event_triggers(engine.ledger(), now, lookahead).await {
             Ok(triggers) => {
                 for trigger in triggers {

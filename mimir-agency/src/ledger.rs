@@ -123,6 +123,38 @@ pub struct Approval {
     pub decided_at: Option<DateTime<Utc>>,
 }
 
+/// How long the ledger keeps operational history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Processed triggers are removed after this age.
+    pub processed_triggers: chrono::Duration,
+    /// Webhook dedupe rows are removed after this age.
+    pub webhook_events: chrono::Duration,
+    /// Decisions are removed after this age.
+    pub decisions: chrono::Duration,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            processed_triggers: chrono::Duration::days(30),
+            webhook_events: chrono::Duration::days(30),
+            decisions: chrono::Duration::days(180),
+        }
+    }
+}
+
+/// Counts removed by one prune pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pruned {
+    /// Processed triggers deleted.
+    pub triggers: u64,
+    /// Webhook dedupe rows deleted.
+    pub webhook_events: u64,
+    /// Decisions deleted.
+    pub decisions: u64,
+}
+
 /// The operational ledger.
 #[derive(Debug, Clone)]
 pub struct Ledger {
@@ -845,6 +877,39 @@ impl Ledger {
         .await?;
         Ok(result.rows_affected() == 1)
     }
+
+    /// Delete operational history older than the retention policy.
+    ///
+    /// Only processed triggers, webhook dedupe rows, and decisions are
+    /// pruned; pending triggers, events, approvals, rule state and cursors are
+    /// kept. Returns how many rows each table lost.
+    pub async fn prune(
+        &self,
+        now: DateTime<Utc>,
+        policy: RetentionPolicy,
+    ) -> Result<Pruned, AgencyError> {
+        let triggers =
+            sqlx::query("DELETE FROM triggers WHERE processed_at IS NOT NULL AND processed_at < ?")
+                .bind(fmt_ts(now - policy.processed_triggers))
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+        let webhook_events = sqlx::query("DELETE FROM webhook_events WHERE received_at < ?")
+            .bind(fmt_ts(now - policy.webhook_events))
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        let decisions = sqlx::query("DELETE FROM decisions WHERE created_at < ?")
+            .bind(fmt_ts(now - policy.decisions))
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(Pruned {
+            triggers,
+            webhook_events,
+            decisions,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1276,6 +1341,101 @@ mod tests {
             ledger.kv_get("cursor").await.unwrap().as_deref(),
             Some("tok-2")
         );
+    }
+
+    #[tokio::test]
+    async fn prune_removes_old_processed_history_and_keeps_pending_and_fresh() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-20T00:00:00Z");
+
+        // Old processed trigger, fresh processed trigger, old pending trigger.
+        let old_proc = sample_trigger("old.processed");
+        let fresh_proc = sample_trigger("fresh.processed");
+        let old_pending = sample_trigger("old.pending");
+        ledger.insert_trigger(&old_proc, now).await.unwrap();
+        ledger.insert_trigger(&fresh_proc, now).await.unwrap();
+        ledger.insert_trigger(&old_pending, now).await.unwrap();
+        ledger
+            .mark_trigger_processed(&old_proc.id, at("2026-11-01T00:00:00Z"))
+            .await
+            .unwrap();
+        ledger
+            .mark_trigger_processed(&fresh_proc.id, at("2026-12-18T00:00:00Z"))
+            .await
+            .unwrap();
+
+        // Old and fresh webhook dedupe rows.
+        ledger
+            .insert_webhook_event("evt-old", "retain.completed", at("2026-11-01T00:00:00Z"))
+            .await
+            .unwrap();
+        ledger
+            .insert_webhook_event("evt-fresh", "retain.completed", at("2026-12-18T00:00:00Z"))
+            .await
+            .unwrap();
+
+        // Old and fresh decisions.
+        let old_decision = DecisionRecord {
+            id: "d-old".into(),
+            trigger_id: "t".into(),
+            rule_name: "r".into(),
+            rule_version: 1,
+            score: 0.5,
+            outcome: "ignored".into(),
+            reason: "old".into(),
+            evidence: vec![],
+            created_at: at("2026-05-01T00:00:00Z"),
+        };
+        let fresh_decision = DecisionRecord {
+            id: "d-fresh".into(),
+            created_at: at("2026-12-18T00:00:00Z"),
+            ..old_decision.clone()
+        };
+        ledger.record_decision(&old_decision).await.unwrap();
+        ledger.record_decision(&fresh_decision).await.unwrap();
+
+        let pruned = ledger.prune(now, RetentionPolicy::default()).await.unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                triggers: 1,
+                webhook_events: 1,
+                decisions: 1
+            }
+        );
+
+        // Pending triggers survive; the fresh ones survive; old ones are gone.
+        let pending = ledger.pending_triggers().await.unwrap();
+        assert_eq!(pending, vec![old_pending]);
+        assert!(
+            !ledger
+                .insert_trigger(&sample_trigger("fresh.processed"), now)
+                .await
+                .unwrap(),
+            "fresh processed trigger still dedupes"
+        );
+        assert!(
+            ledger
+                .insert_trigger(&sample_trigger("old.processed"), now)
+                .await
+                .unwrap(),
+            "old trigger row was pruned"
+        );
+        assert!(
+            !ledger
+                .insert_webhook_event("evt-fresh", "retain.completed", now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            ledger
+                .insert_webhook_event("evt-old", "retain.completed", now)
+                .await
+                .unwrap()
+        );
+        let decisions = ledger.decisions(10).await.unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].id, "d-fresh");
     }
 
     #[tokio::test]

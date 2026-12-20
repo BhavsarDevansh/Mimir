@@ -95,7 +95,9 @@ A small SQLite database at `<data_dir>/ledger.sqlite` (WAL). It stores only what
 | `webhook_events` | Hindsight webhook `event_id` dedupe. |
 | `kv` | Cursors (the per-account CalDAV `sync-token`). |
 
-Timestamps are stored as RFC 3339 text. All queries are parameterised; the schema is applied idempotently at open, and `Ledger::open` runs small column migrations (e.g. adding `events.href`) for ledgers created by earlier versions.
+Timestamps are stored as RFC 3339 text. All queries are parameterised; the schema is applied idempotently at open, and `Ledger::open` runs small column migrations (e.g. adding `events.href`, `events.timezone`, `events.exdates_json`, `events.overrides_json`) for ledgers created by earlier versions.
+
+Retention: the daemon runs `Ledger::prune` at startup and then hourly (`RetentionPolicy::default()`): processed triggers older than 30 days, webhook dedupe rows older than 30 days, and decisions older than 180 days are deleted. Pending triggers, events, approvals, rule state and cursors are never pruned. Pruning old dedupe rows is safe because calendar occurrences and timer slots are far in the past by then and Hindsight does not redeliver day-old webhooks.
 
 ## Scheduler
 

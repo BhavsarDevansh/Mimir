@@ -50,7 +50,7 @@ pub use error::AgencyError;
 pub use event::{
     CalendarDeletion, CalendarEvent, EventKind, EventOverride, classify_event, events_from_vevents,
 };
-pub use ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger};
+pub use ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger, Pruned, RetentionPolicy};
 pub use policy::{PolicyDecision, QuietHours};
 pub use rule::{Rule, RuleDeliver, RuleSet};
 pub use schedule::Schedule;

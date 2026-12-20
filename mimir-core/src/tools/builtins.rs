@@ -24,6 +24,11 @@ pub const TOOL_GET_CURRENT_TIME: &str = "get_current_time";
 /// Tool name: weather for a location.
 pub const TOOL_GET_WEATHER: &str = "get_weather";
 
+/// Document-id prefixes that Mimir itself owns; the model may not overwrite
+/// them through `memory_remember` (calendar sync and feedback records manage
+/// their own lifecycle).
+const PROTECTED_DOCUMENT_PREFIXES: [&str; 2] = ["mimir:feedback:", "mimir:calendar:"];
+
 fn no_args_schema() -> Value {
     json!({ "type": "object", "properties": {}, "additionalProperties": false })
 }
@@ -334,7 +339,7 @@ impl Tool for MemoryRememberTool {
                     "items": { "type": "string" },
                     "description": "Optional namespaced tags, e.g. ['dom:travel']."
                 },
-                "document_id": { "type": "string", "description": "Optional stable document id (replaces an existing document with the same id)." }
+                "document_id": { "type": "string", "description": "Optional stable document id (replaces an existing document with the same id; Mimir-managed ids such as mimir:calendar:… and mimir:feedback:… cannot be overwritten)." }
             },
             "required": ["content"],
             "additionalProperties": false
@@ -344,7 +349,18 @@ impl Tool for MemoryRememberTool {
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let content = required_str(&args, "content")?;
         let context = optional_str(&args, "context");
-        let document_id = optional_str(&args, "document_id").unwrap_or_else(|| {
+        let explicit_id = optional_str(&args, "document_id");
+        if let Some(id) = &explicit_id {
+            if PROTECTED_DOCUMENT_PREFIXES
+                .iter()
+                .any(|prefix| id.starts_with(prefix))
+            {
+                return Err(ToolError::InvalidArgs(format!(
+                    "document_id `{id}` is managed by Mimir; choose a new document id"
+                )));
+            }
+        }
+        let document_id = explicit_id.unwrap_or_else(|| {
             mimir_memory::conventions::document_id("harness", &uuid::Uuid::new_v4().to_string())
         });
         let mut doc = RetainDoc::new(document_id.clone())
@@ -493,6 +509,37 @@ mod tests {
         let tool = MemoryRememberTool::new(mem);
         let err = tool.call(json!({"content": "  "})).await.unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
+    }
+
+    #[tokio::test]
+    async fn remember_tool_refuses_to_overwrite_mimir_managed_documents() {
+        let mem = Arc::new(FakeMemory::new());
+        mem.retain(
+            RetainDoc::new("mimir:calendar:default:uid-1")
+                .tag("src:calendar")
+                .text("Original event"),
+        )
+        .await
+        .unwrap();
+        let tool = MemoryRememberTool::new(mem.clone());
+        for protected in ["mimir:calendar:default:uid-1", "mimir:feedback:approval-1"] {
+            let err = tool
+                .call(json!({"content": "Overwrite", "document_id": protected}))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ToolError::InvalidArgs(_)), "{err}");
+            assert!(err.to_string().contains("managed by Mimir"), "{err}");
+        }
+        assert_eq!(
+            mem.document("mimir:calendar:default:uid-1").unwrap().1,
+            vec!["Original event"],
+            "protected document must be unchanged"
+        );
+        // An explicit harness document id still works.
+        tool.call(json!({"content": "New fact", "document_id": "mimir:harness:fact-1"}))
+            .await
+            .unwrap();
+        assert!(mem.document("mimir:harness:fact-1").is_some());
     }
 
     #[tokio::test]

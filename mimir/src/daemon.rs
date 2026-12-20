@@ -67,6 +67,7 @@ pub async fn run_daemon(config: Config) -> anyhow::Result<()> {
         notifier,
         Arc::new(config.clone()),
         memory.clone(),
+        ledger.clone(),
     ));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let engine = Arc::new(

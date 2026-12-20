@@ -123,7 +123,7 @@ mimir reminders snooze REMINDER_ID 1d
 mimir reminders done REMINDER_ID
 ```
 
-When a reminder is due, the scheduler wakes the daemon and the `reminder_due` rule decides what happens — the example rule `reminder.due` (written by `mimir init`, also in `examples/rules/reminder_due.toml`) sends a notification straight away. `mimir reminders cancel <id>` drops one you no longer need, and `mimir reminders list --all` shows closed ones. Reminders created this way record their source as `cli`; reminders the agent sets during a conversation or a rule run (through its `create_reminder` tool) record `tool` and can point back to the memory document they came from. A reminder that has fired stays visible in `mimir reminders` until you snooze or close it.
+When a reminder is due, the scheduler wakes the daemon and the `reminder_due` rule decides what happens — the example rule `reminder.due` (written by `mimir init`, also in `examples/rules/reminder_due.toml`) sends a notification straight away. If a rule's agent decides a reminder would help, it does not create it behind your back in a `managed` rule: the reminder shows up in your inbox as "Create reminder: …" and is created when you approve it. In an `autonomous` rule the agent's reminders are created straight away (they are internal and safe). `mimir reminders cancel <id>` drops one you no longer need, and `mimir reminders list --all` shows closed ones. Reminders created this way record their source as `cli`; reminders the agent sets during a conversation or a rule run (through its `create_reminder` tool) record `tool` and can point back to the memory document they came from. A reminder that has fired stays visible in `mimir reminders` until you snooze or close it.
 
 ## Deliveries beyond notifications
 

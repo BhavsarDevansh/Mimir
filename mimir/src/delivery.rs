@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use mimir_agency::{AgencyError, DeliverAction, Deliverer, Notifier};
+use mimir_agency::{AgencyError, DeliverAction, Deliverer, Ledger, Notifier, Reminder};
 use mimir_calendar::{CalDavAuth, CalDavClient, format_vevent};
 use mimir_core::config::{CalendarActionConfig, Config};
 use mimir_memory::Memory;
@@ -18,15 +18,23 @@ pub struct SystemDeliverer {
     notifier: Arc<dyn Notifier>,
     config: Arc<Config>,
     memory: Arc<dyn Memory>,
+    ledger: Ledger,
 }
 
 impl SystemDeliverer {
-    /// Build a deliverer from the notifier, configuration, and memory backend.
-    pub fn new(notifier: Arc<dyn Notifier>, config: Arc<Config>, memory: Arc<dyn Memory>) -> Self {
+    /// Build a deliverer from the notifier, configuration, memory backend, and
+    /// operational ledger (for approved reminder proposals).
+    pub fn new(
+        notifier: Arc<dyn Notifier>,
+        config: Arc<Config>,
+        memory: Arc<dyn Memory>,
+        ledger: Ledger,
+    ) -> Self {
         Self {
             notifier,
             config,
             memory,
+            ledger,
         }
     }
 
@@ -180,6 +188,28 @@ impl Deliverer for SystemDeliverer {
                     AgencyError::Delivery(format!("forgetting document {document_id}: {e}"))
                 })
             }
+            DeliverAction::CreateReminder {
+                title,
+                due_at,
+                notes,
+                source_document,
+                source,
+            } => {
+                let reminder = Reminder::from_proposal(
+                    title,
+                    *due_at,
+                    source,
+                    notes.as_deref(),
+                    source_document.as_deref(),
+                    Utc::now(),
+                )
+                .map_err(|e| AgencyError::Delivery(format!("creating reminder: {e}")))?;
+                self.ledger
+                    .create_reminder(&reminder)
+                    .await
+                    .map_err(|e| AgencyError::Delivery(format!("creating reminder: {e}")))?;
+                Ok(())
+            }
         }
     }
 }
@@ -285,12 +315,18 @@ mod tests {
     use wiremock::matchers::{body_json, body_string_contains, header, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn deliverer_with(config: Config) -> SystemDeliverer {
-        deliverer_with_memory(config, Arc::new(FakeMemory::new()))
+    async fn deliverer_with(config: Config) -> SystemDeliverer {
+        deliverer_with_memory(config, Arc::new(FakeMemory::new())).await
     }
 
-    fn deliverer_with_memory(config: Config, memory: Arc<dyn Memory>) -> SystemDeliverer {
-        SystemDeliverer::new(Arc::new(RecordingNotifier::new()), Arc::new(config), memory)
+    async fn deliverer_with_memory(config: Config, memory: Arc<dyn Memory>) -> SystemDeliverer {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        SystemDeliverer::new(
+            Arc::new(RecordingNotifier::new()),
+            Arc::new(config),
+            memory,
+            ledger,
+        )
     }
 
     #[tokio::test]
@@ -300,7 +336,7 @@ mod tests {
             .retain(RetainDoc::new("mimir:harness:old-fact").text("Outdated fact"))
             .await
             .unwrap();
-        let deliverer = deliverer_with_memory(Config::default(), memory.clone());
+        let deliverer = deliverer_with_memory(Config::default(), memory.clone()).await;
         assert_eq!(memory.document_count(), 1);
         deliverer
             .deliver(&DeliverAction::MemoryForget {
@@ -325,7 +361,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.paths.data_dir = Some(dir.path().join("data"));
-        let deliverer = deliverer_with(config);
+        let deliverer = deliverer_with(config).await;
         deliverer
             .deliver(&DeliverAction::EmailDraft {
                 to: Some("me@example.com".into()),
@@ -364,6 +400,7 @@ mod tests {
         config.actions.home_assistant.base_url = Some(server.uri());
         config.actions.home_assistant.token = Some("ha-token".into());
         deliverer_with(config)
+            .await
             .deliver(&DeliverAction::HomeAssistant {
                 service: "notify.phone".into(),
                 data: json!({"message": "hi"}),
@@ -393,6 +430,7 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         deliverer_with(config)
+            .await
             .deliver(&DeliverAction::CalendarEvent {
                 title: "Check in: Flight NZ123".into(),
                 starts_at: starts,
@@ -415,6 +453,7 @@ mod tests {
         config.actions.home_assistant.base_url = Some(server.uri());
         config.actions.home_assistant.token = Some("bad".into());
         let err = deliverer_with(config)
+            .await
             .deliver(&DeliverAction::HomeAssistant {
                 service: "notify.phone".into(),
                 data: json!({}),
@@ -426,7 +465,7 @@ mod tests {
 
     #[tokio::test]
     async fn unconfigured_integrations_report_configuration_errors() {
-        let deliverer = deliverer_with(Config::default());
+        let deliverer = deliverer_with(Config::default()).await;
         let err = deliverer
             .deliver(&DeliverAction::HomeAssistant {
                 service: "notify.phone".into(),
@@ -449,5 +488,37 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("actions.calendar.url"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn create_reminder_delivery_creates_the_reminder_in_the_ledger() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let deliverer = SystemDeliverer::new(
+            Arc::new(RecordingNotifier::new()),
+            Arc::new(Config::default()),
+            Arc::new(FakeMemory::new()),
+            ledger.clone(),
+        );
+        let due_at = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let due_at = DateTime::parse_from_rfc3339(&due_at)
+            .unwrap()
+            .with_timezone(&Utc);
+        deliverer
+            .deliver(&DeliverAction::CreateReminder {
+                title: "Check visa".into(),
+                due_at,
+                notes: Some("From the email".into()),
+                source_document: Some("mimir:email:1".into()),
+                source: "rule:flight.prep".into(),
+            })
+            .await
+            .unwrap();
+        let reminders = ledger.reminders(false, 10).await.unwrap();
+        assert_eq!(reminders.len(), 1);
+        assert_eq!(reminders[0].title, "Check visa");
+        assert_eq!(reminders[0].due_at, due_at);
+        assert_eq!(reminders[0].notes.as_deref(), Some("From the email"));
+        assert_eq!(reminders[0].source, "rule:flight.prep");
+        assert_eq!(reminders[0].status, mimir_agency::ReminderStatus::Pending);
     }
 }

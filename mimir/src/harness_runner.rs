@@ -1,10 +1,12 @@
 //! Bridges the agency layer's [`AgentRunner`] boundary to the bounded
 //! harness in `mimir-core`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use mimir_agency::{AgencyError, AgentRunOutput, AgentRunRequest, AgentRunner, Ledger};
+use mimir_agency::{
+    AgencyError, AgentRunOutput, AgentRunRequest, AgentRunner, DeliverAction, Ledger,
+};
 use mimir_core::config::Config;
 use mimir_core::harness::{
     DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig, HarnessEvent, HarnessRequest, default_tool_names,
@@ -16,7 +18,7 @@ use mimir_memory::Memory;
 
 use crate::tools::{
     CalendarSearchTool, CreateReminderTool, EmailSearchTool, ProposeForgetTool,
-    TOOL_CALENDAR_SEARCH, TOOL_CREATE_REMINDER, TOOL_EMAIL_SEARCH,
+    ProposedCreateReminderTool, TOOL_CALENDAR_SEARCH, TOOL_CREATE_REMINDER, TOOL_EMAIL_SEARCH,
 };
 
 /// Runs bounded agent harnesses for daemon-triggered rules.
@@ -77,13 +79,22 @@ impl AgentRunner for HarnessRunner {
         } else {
             request.tools.clone()
         };
-        let subset = self.tools.subset(&tool_names);
+        let mut subset = self.tools.subset(&tool_names);
         let tool_count = subset.len();
         if tool_count == 0 {
             return Err(AgencyError::Agent(format!(
                 "rule `{}` allows no registered tools (allowed: {})",
                 request.rule_name,
                 tool_names.join(", ")
+            )));
+        }
+        // Inside a rule run, reminder creation is a typed proposal: the engine
+        // routes it through the rule's policy instead of creating it directly.
+        let proposals: Arc<Mutex<Vec<DeliverAction>>> = Arc::new(Mutex::new(Vec::new()));
+        if subset.get(TOOL_CREATE_REMINDER).is_some() {
+            subset.register(Arc::new(ProposedCreateReminderTool::new(
+                Arc::clone(&proposals),
+                request.rule_name.clone(),
             )));
         }
 
@@ -146,9 +157,11 @@ impl AgentRunner for HarnessRunner {
             })
             .await
             .map_err(|e| AgencyError::Agent(e.to_string()))?;
+        let proposals = proposals.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Ok(AgentRunOutput {
             text: outcome.text,
             tool_calls: outcome.tool_invocations.len(),
+            proposals,
         })
     }
 }
@@ -248,6 +261,98 @@ mod tests {
         assert!(
             body.contains("\"memory_forget\""),
             "memory_forget tool missing from request: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rule_runs_turn_create_reminder_calls_into_proposals() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_mock = calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_req: &wiremock::Request| {
+                if calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "create_reminder",
+                                        "arguments": "{\"title\":\"Check visa\",\"in\":\"3d\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "I proposed a reminder." }
+                        }]
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let mut config = Config::default();
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "test-key".into();
+        let memory: Arc<dyn Memory> = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let runner = HarnessRunner::from_config(&config, memory, ledger.clone()).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let trigger = Trigger::new(
+            TriggerKind::Connector,
+            "event.upcoming:test",
+            now,
+            vec![],
+            TriggerPayload::EventUpcoming(EventUpcoming {
+                event_id: "calendar:default:uid-1".into(),
+                title: "Flight NZ123".into(),
+                starts_at: now,
+                ends_at: None,
+                location: None,
+                event_kind: "flight".into(),
+                attendees: vec![],
+                document_id: None,
+            }),
+        );
+        let output = runner
+            .run(AgentRunRequest {
+                rule_name: "flight.prep".into(),
+                goal: "Set a reminder if needed.".into(),
+                trigger,
+                evidence: vec![],
+                mental_model: None,
+                context: vec![],
+                tools: vec!["create_reminder".into()],
+                max_turns: Some(2),
+                max_seconds: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.text, "I proposed a reminder.");
+        assert_eq!(output.proposals.len(), 1);
+        match &output.proposals[0] {
+            DeliverAction::CreateReminder { title, source, .. } => {
+                assert_eq!(title, "Check visa");
+                assert_eq!(source, "rule:flight.prep");
+            }
+            other => panic!("expected create_reminder proposal, got {other:?}"),
+        }
+        assert!(
+            ledger.reminders(false, 10).await.unwrap().is_empty(),
+            "a rule-run proposal must not create the reminder before policy"
         );
     }
 }

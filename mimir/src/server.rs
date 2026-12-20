@@ -382,6 +382,7 @@ mod tests {
             Ok(AgentRunOutput {
                 text: "Bring a raincoat and check in online.".into(),
                 tool_calls: 1,
+                proposals: Vec::new(),
             })
         }
     }

@@ -38,9 +38,7 @@ The reactive side — `mimir run "…"` and `mimir chat` — runs the same bound
 
 ## What's next
 
-The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The full direction lives in `docs/roadmap.md`; current next steps:
-
-- **Structured LLM proposals** — validated typed proposals (e.g. reminders) routed through policy.
+The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The full direction and deliberate limits live in `docs/roadmap.md`. No roadmap items are queued right now; new steps will be added here as they come up.
 
 ## Workspace
 

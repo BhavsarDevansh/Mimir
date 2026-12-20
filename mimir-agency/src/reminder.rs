@@ -111,6 +111,34 @@ impl Reminder {
         source_document: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Self, AgencyError> {
+        Self::build(title, due_at, source, notes, source_document, now, false)
+    }
+
+    /// Build a reminder from an approved proposal. The due time may already
+    /// have passed while the user was deciding; such a reminder is created
+    /// as pending and fires on the next scheduler tick instead of being
+    /// rejected.
+    pub fn from_proposal(
+        title: &str,
+        due_at: DateTime<Utc>,
+        source: &str,
+        notes: Option<&str>,
+        source_document: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Self, AgencyError> {
+        Self::build(title, due_at, source, notes, source_document, now, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        title: &str,
+        due_at: DateTime<Utc>,
+        source: &str,
+        notes: Option<&str>,
+        source_document: Option<&str>,
+        now: DateTime<Utc>,
+        allow_past_due: bool,
+    ) -> Result<Self, AgencyError> {
         let title = validate_text(title, MAX_REMINDER_TITLE_CHARS, "reminder title")?;
         let notes = match notes.map(str::trim).filter(|value| !value.is_empty()) {
             Some(notes) => Some(validate_text(
@@ -129,7 +157,15 @@ impl Reminder {
             )?),
             None => None,
         };
-        validate_due_at(due_at, now)?;
+        if allow_past_due {
+            if due_at > now + TimeDelta::days(MAX_REMINDER_HORIZON_DAYS) {
+                return Err(AgencyError::InvalidInput(
+                    "reminder due time is more than five years ahead".into(),
+                ));
+            }
+        } else {
+            validate_due_at(due_at, now)?;
+        }
         Ok(Self {
             id: Uuid::new_v4().to_string(),
             title,
@@ -233,6 +269,35 @@ mod tests {
         let json = serde_json::to_string(&reminder).unwrap();
         let back: Reminder = serde_json::from_str(&json).unwrap();
         assert_eq!(back, reminder);
+    }
+
+    #[test]
+    fn from_proposal_accepts_an_overdue_due_time_but_keeps_bounds() {
+        let now = at("2026-12-20T12:00:00Z");
+        let overdue = at("2026-12-20T10:00:00Z");
+        // Direct creation rejects a two-hour-old due time.
+        assert!(matches!(
+            Reminder::new("Late reminder", overdue, "tool", None, None, now),
+            Err(AgencyError::InvalidInput(_))
+        ));
+        // An approved proposal may be overdue while the user was deciding.
+        let reminder =
+            Reminder::from_proposal("Late reminder", overdue, "rule:x", None, None, now).unwrap();
+        assert_eq!(reminder.due_at, overdue);
+        assert_eq!(reminder.status, ReminderStatus::Pending);
+        // Still bounded: invalid text and far-future times are rejected.
+        assert!(Reminder::from_proposal("", overdue, "rule:x", None, None, now).is_err());
+        assert!(
+            Reminder::from_proposal(
+                "Too far",
+                now + TimeDelta::days(MAX_REMINDER_HORIZON_DAYS + 1),
+                "rule:x",
+                None,
+                None,
+                now
+            )
+            .is_err()
+        );
     }
 
     #[test]

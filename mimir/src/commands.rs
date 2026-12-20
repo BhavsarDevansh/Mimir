@@ -8,9 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use mimir_agency::{
-    AgencyEngine, Approval, CalendarDeletion, CalendarEvent, Clock, DecisionRecord, Deliverer,
-    Ledger, LogNotifier, NotifyOnly, Reminder, Rule, RuleSet, SystemClock, TimerFired, Trigger,
-    TriggerKind, TriggerPayload, parse_duration, reminder::validate_due_at,
+    AgencyEngine, Approval, CalendarDeletion, CalendarEvent, Clock, DecisionRecord, DeliverAction,
+    Deliverer, Ledger, LogNotifier, NotifyOnly, Reminder, Rule, RuleSet, SystemClock, TimerFired,
+    Trigger, TriggerKind, TriggerPayload, parse_duration, reminder::validate_due_at,
 };
 use mimir_calendar::{CalDavAuth, CalDavClient, parse_icalendar};
 use mimir_core::config::{Config, example_config_toml_with_secret};
@@ -960,6 +960,15 @@ async fn cmd_rules(config_arg: Option<&PathBuf>, command: Option<RulesCommand>) 
                 }
                 if let Some(deliver) = &report.deliver {
                     println!("  deliver: {}", deliver.kind());
+                }
+                for proposal in &report.proposals {
+                    let summary = match proposal {
+                        DeliverAction::CreateReminder { title, due_at, .. } => {
+                            format!("create_reminder \"{title}\" due {}", due_at.to_rfc3339())
+                        }
+                        other => other.kind().to_string(),
+                    };
+                    println!("  proposal: {summary}");
                 }
             }
             Ok(())

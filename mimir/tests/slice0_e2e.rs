@@ -1799,3 +1799,142 @@ body = "{{from}} — {{snippet}}"
     let stop = run_mimir(&config, &["stop"]).await;
     assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rule_agent_reminder_proposal_waits_for_approval() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/default/banks/devansh/memories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "bank_id": "devansh",
+            "items_count": 1,
+            "async": true,
+            "operation_id": "op-retain"
+        })))
+        .mount(&server)
+        .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_mock = calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(move |_req: &wiremock::Request| {
+            if calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "create_reminder",
+                                    "arguments": "{\"title\":\"Check visa\",\"in\":\"3d\",\"notes\":\"Before the flight\"}"
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "I suggest a reminder to check your visa three days from now."
+                        }
+                    }]
+                }))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    std::fs::write(
+        rules_dir.join("flight_reminder.toml"),
+        r#"
+name = "flight.reminder"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+within = "24h"
+[policy]
+mode = "managed"
+[action]
+type = "agent_run"
+goal = "Review the upcoming flight and propose any reminder needed."
+tools = ["create_reminder"]
+max_turns = 3
+notify_title = "Flight check: {{title}}"
+"#,
+    )
+    .unwrap();
+    let ics = write_ics(&dir);
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+    let out = run_mimir(&config, &["calendar", "import", ics.to_str().unwrap()]).await;
+    assert!(out.status.success(), "import failed: {}", stderr(&out));
+
+    let mut approvals: Vec<Value> = Vec::new();
+    for _ in 0..100 {
+        let out = run_mimir(&config, &["inbox", "--json"]).await;
+        if out.status.success() {
+            let value = json_output(&out).await;
+            if let Some(items) = value.as_array()
+                && items.len() >= 2
+            {
+                approvals = items.clone();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(approvals.len(), 2, "{approvals:?}");
+    let proposal = approvals
+        .iter()
+        .find(|approval| approval["deliver"]["type"] == "create_reminder")
+        .expect("reminder proposal approval");
+    assert_eq!(proposal["title"], "Create reminder: Check visa");
+    assert!(
+        proposal["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Before the flight"),
+        "{}",
+        proposal["body"]
+    );
+    let main = approvals
+        .iter()
+        .find(|approval| approval["deliver"]["type"] == "notify")
+        .expect("main suggestion approval");
+    assert_eq!(main["title"], "Flight check: Flight NZ123 to Wellington");
+
+    // Nothing is created before approval.
+    let out = run_mimir(&config, &["reminders", "list", "--json"]).await;
+    assert!(json_output(&out).await.as_array().unwrap().is_empty());
+
+    let id = proposal["id"].as_str().unwrap().to_string();
+    let out = run_mimir(&config, &["approve", &id, "--json"]).await;
+    assert!(out.status.success(), "approve failed: {}", stderr(&out));
+    let approved = json_output(&out).await;
+    assert_eq!(approved["status"], "executed");
+
+    let out = run_mimir(&config, &["reminders", "list", "--json"]).await;
+    let reminders = json_output(&out).await;
+    assert_eq!(reminders.as_array().unwrap().len(), 1);
+    assert_eq!(reminders[0]["title"], "Check visa");
+    assert_eq!(reminders[0]["source"], "rule:flight.reminder");
+    assert_eq!(reminders[0]["notes"], "Before the flight");
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}

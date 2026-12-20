@@ -25,7 +25,7 @@ Both work without the daemon; they need only the config and Hindsight.
 
 | Command | Description |
 |---|---|
-| `mimir inbox [--all] [--limit N] [--json]` | Pending suggestions (or history with `--all`); each shows its delivery target (`deliver=notify`, `email_draft`, `home_assistant`, `calendar_event`, or `memory_forget`). |
+| `mimir inbox [--all] [--limit N] [--json]` | Pending suggestions (or history with `--all`); each shows its delivery target (`deliver=notify`, `email_draft`, `home_assistant`, `calendar_event`, `memory_forget`, or `create_reminder`). |
 | `mimir approve APPROVAL_ID [--json]` | Execute the suggestion's delivery (notification, email draft, Home Assistant call, calendar event, or approved memory forget), mark it executed, retain acceptance feedback (skipped for memory forgets). If the transport fails, exits non-zero, marks the approval failed, and leaves a pending outbox entry scheduled for retry. |
 | `mimir reject APPROVAL_ID [--json]` | Mark it rejected and retain rejection feedback. |
 | `mimir retry APPROVAL_ID [--json]` | Retry a failed approval's delivery immediately (bypassing the outbox backoff); on success the approval becomes executed and acceptance feedback is retained. 404 unknown, 409 not failed. |
@@ -38,7 +38,7 @@ Both work without the daemon; they need only the config and Hindsight.
 | `mimir rules list [--json]` | List loaded rules with enabled state, policy mode, trigger, and action. |
 | `mimir rules show <name>` | Print one rule as TOML. |
 | `mimir rules stats [--json]` | Per-rule learning view: fire count, decision counts by outcome, approval counts by status, trailing acceptance/rejection streaks, and any active learning adjustment or promotion hint. |
-| `mimir rules test <name> [--trigger file.json\|-] [--no-agent] [--json]` | Preview what the rule would do for a trigger (evidence, context packs, score, policy, draft, delivery target) without writing the ledger, queueing approvals, running the deliverer, or retaining feedback. Timer rules use the current time when `--trigger` is omitted; `--no-agent` skips the LLM and shows the rendered goal. |
+| `mimir rules test <name> [--trigger file.json\|-] [--no-agent] [--json]` | Preview what the rule would do for a trigger (evidence, context packs, score, policy, draft, delivery target, agent proposals) without writing the ledger, queueing approvals, running the deliverer, or retaining feedback. Timer rules use the current time when `--trigger` is omitted; `--no-agent` skips the LLM and shows the rendered goal. |
 
 ## Memory
 
@@ -61,7 +61,7 @@ Mimir's own scheduler items, stored in the ledger (no daemon needed to manage th
 | `mimir reminders done <id> [--json]` | Close an open reminder as done. |
 | `mimir reminders cancel <id> [--json]` | Cancel an open reminder. |
 
-When a reminder is due the scheduler emits a `reminder.due` trigger and marks the reminder fired; a rule with `kind = "reminder_due"` decides what happens (the `reminder_due.toml` example notifies automatically). Reminders are only emitted while an enabled `reminder_due` rule exists. Closed reminders older than the retention window (180 days) are pruned with the rest of the ledger history.
+When a reminder is due the scheduler emits a `reminder.due` trigger and marks the reminder fired; a rule with `kind = "reminder_due"` decides what happens (the `reminder_due.toml` example notifies automatically). Reminders are only emitted while an enabled `reminder_due` rule exists. Closed reminders older than the retention window (180 days) are pruned with the rest of the ledger history. Reminders proposed by the agent inside a rule run follow that rule's policy: `autonomous` rules create them automatically, `managed` rules queue a `Create reminder: …` approval (`mimir approve`) first; `mimir run`/`mimir chat` create them immediately.
 
 ## Email (Apple Mail local store)
 

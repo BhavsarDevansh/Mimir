@@ -44,5 +44,7 @@ Deliveries go through the outbox (`mimir-agency::outbox` + the ledger's `outbox`
 
 Memory curation: remembers/updates are automatic through `memory_remember`; `memory_forget` is a binary ledger-backed tool that only queues a `memory_forget` approval (rule `memory.curation`), which the engine executes through the deliverer as `Memory::delete_document` when approved. Memory-curation approvals skip preference-feedback documents.
 
+Structured proposals: in rule runs `HarnessRunner` swaps `create_reminder` for `ProposedCreateReminderTool`, which records `DeliverAction::CreateReminder` proposals into `AgentRunOutput::proposals`; the engine applies safe proposals automatically for `autonomous` rules and queues approvals for `managed` rules (or consequential proposals). `SystemDeliverer` executes `CreateReminder` by writing a `Reminder::from_proposal` into the ledger. Interactive CLI runs keep the direct `CreateReminderTool`.
+
 - Richer webhook-driven standing rules (currently tag-subscription `memory_changed`).
 - Hindsight reranker tuning for faster recall (locally: per-budget candidate caps 50/100/300, 4 ONNX threads, 256-token pairs, int8 quantized MiniLM-L-6 — recall now ~1.5–3 s; the harness also caps repeated tool calls at 3 and bounds every run with `max_seconds`).

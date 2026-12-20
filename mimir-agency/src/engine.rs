@@ -125,6 +125,11 @@ pub struct DryRunReport {
     /// The delivery that would run, when a draft was produced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver: Option<DeliverAction>,
+    /// Typed proposals the agent produced. For an `autonomous` rule safe
+    /// proposals would apply automatically and consequential ones would queue
+    /// for approval; for a `managed` rule every proposal queues for approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposals: Vec<DeliverAction>,
     /// Rendered agent goal when the agent run was skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
@@ -303,6 +308,7 @@ impl AgencyEngine {
             title: None,
             body: None,
             deliver: None,
+            proposals: Vec::new(),
             goal: None,
         };
         if !rule.enabled {
@@ -397,7 +403,7 @@ impl AgencyEngine {
             .draft(rule, trigger, &evidence, mental_model.as_ref(), &context)
             .await
         {
-            Ok((title, body)) => match build_delivery(rule, trigger, &title, &body, now) {
+            Ok(draft) => match build_delivery(rule, trigger, &draft.title, &draft.body, now) {
                 Ok(deliver) => {
                     if wants_autonomous
                         && deliver.is_consequential()
@@ -408,9 +414,34 @@ impl AgencyEngine {
                             .reason
                             .push_str(&format!("; {} delivery requires approval", deliver.kind()));
                     }
-                    report.title = Some(title);
-                    report.body = Some(body);
+                    if wants_autonomous {
+                        let gated = draft
+                            .proposals
+                            .iter()
+                            .filter(|proposal| {
+                                proposal.is_consequential() && !self.allow_autonomous_side_effects
+                            })
+                            .count();
+                        if gated > 0 {
+                            report.outcome = "would_manage".into();
+                            report
+                                .reason
+                                .push_str(&format!("; {gated} proposal(s) require approval"));
+                        }
+                    }
+                    let queued_proposals = draft.proposals.len();
+                    report.title = Some(draft.title);
+                    report.body = Some(draft.body);
                     report.deliver = Some(deliver);
+                    report.proposals = draft.proposals;
+                    if queued_proposals > 0
+                        && report.outcome == "would_manage"
+                        && !report.reason.contains("proposal(s)")
+                    {
+                        report.reason.push_str(&format!(
+                            "; {queued_proposals} proposal(s) queued for approval"
+                        ));
+                    }
                 }
                 Err(e) => {
                     report.outcome = "failed".into();
@@ -500,91 +531,40 @@ impl AgencyEngine {
                     .draft(rule, trigger, &evidence, mental_model.as_ref(), &context)
                     .await
                 {
-                    Ok((title, body)) => match build_delivery(rule, trigger, &title, &body, now) {
-                        Ok(deliver) => {
-                            let consequential = deliver.is_consequential();
-                            let autonomous = wants_autonomous
-                                && (self.allow_autonomous_side_effects || !consequential);
-                            if autonomous {
-                                let kind = deliver.kind();
-                                let entry = self
-                                    .queue_outbox(
-                                        None,
-                                        &rule.name,
-                                        &trigger.id,
-                                        &title,
-                                        &body,
-                                        &deliver,
-                                        now,
-                                    )
-                                    .await?;
-                                // The cooldown starts once the delivery is queued
-                                // so a failed attempt's retry does not race a
-                                // duplicate trigger for the same opportunity.
-                                self.ledger.touch_rule_fired(&rule.name, now).await?;
-                                match self.attempt_outbox(&entry, now).await? {
-                                    OutboxAttempt::Delivered => {
-                                        let doc = delivered_feedback_doc(
-                                            &rule.name,
-                                            &trigger.id,
-                                            kind,
-                                            &title,
-                                            &body,
-                                            now,
-                                        );
-                                        if let Err(e) = self.memory.retain(doc).await {
-                                            warn!(error = %e, "failed to retain delivery feedback");
-                                        }
-                                        DecisionOutcome::Notified { title }
-                                    }
-                                    OutboxAttempt::Failed {
-                                        error,
-                                        retry_scheduled_for,
-                                    } => {
-                                        let reason = match retry_scheduled_for {
-                                            Some(next) => format!(
-                                                "{error}; retry scheduled for {}",
-                                                next.to_rfc3339()
-                                            ),
-                                            None => format!(
-                                                "{error}; gave up after {OUTBOX_MAX_ATTEMPTS} attempts"
-                                            ),
-                                        };
-                                        DecisionOutcome::Failed { reason }
-                                    }
-                                }
-                            } else {
-                                let reason = if wants_autonomous && consequential {
-                                    format!(
-                                        "{reason}; {} delivery requires approval",
-                                        deliver.kind()
-                                    )
-                                } else {
-                                    reason
-                                };
-                                let approval = self
-                                    .queue_suggestion(
+                    Ok(draft) => {
+                        match build_delivery(rule, trigger, &draft.title, &draft.body, now) {
+                            Ok(deliver) => {
+                                if wants_autonomous {
+                                    self.run_autonomous_draft(
                                         &decision_id,
                                         rule,
                                         trigger,
-                                        title,
-                                        body,
+                                        &draft,
                                         deliver,
                                         &evidence,
                                         now,
+                                        reason,
                                     )
-                                    .await?;
-                                self.ledger.touch_rule_fired(&rule.name, now).await?;
-                                DecisionOutcome::Suggested {
-                                    approval_id: approval.id,
-                                    reason,
+                                    .await?
+                                } else {
+                                    self.run_managed_draft(
+                                        &decision_id,
+                                        rule,
+                                        trigger,
+                                        &draft,
+                                        deliver,
+                                        &evidence,
+                                        now,
+                                        reason,
+                                    )
+                                    .await?
                                 }
                             }
+                            Err(e) => DecisionOutcome::Failed {
+                                reason: format!("preparing delivery failed: {e}"),
+                            },
                         }
-                        Err(e) => DecisionOutcome::Failed {
-                            reason: format!("preparing delivery failed: {e}"),
-                        },
-                    },
+                    }
                     Err(e) => DecisionOutcome::Failed {
                         reason: format!("drafting failed: {e}"),
                     },
@@ -646,7 +626,7 @@ impl AgencyEngine {
         evidence: &[Evidence],
         mental_model: Option<&MentalModel>,
         context: &[ContextBlock],
-    ) -> Result<(String, String), AgencyError> {
+    ) -> Result<Draft, AgencyError> {
         let vars = template_vars(trigger, &rule.name);
         match &rule.action {
             RuleAction::AgentRun {
@@ -677,12 +657,197 @@ impl AgencyEngine {
                 if body.is_empty() {
                     return Err(AgencyError::Agent("agent returned an empty answer".into()));
                 }
-                Ok((title, body))
+                Ok(Draft {
+                    title,
+                    body,
+                    proposals: output.proposals,
+                })
             }
-            RuleAction::Notify { title, body } => {
-                Ok((render_template(title, &vars), render_template(body, &vars)))
+            RuleAction::Notify { title, body } => Ok(Draft {
+                title: render_template(title, &vars),
+                body: render_template(body, &vars),
+                proposals: Vec::new(),
+            }),
+        }
+    }
+
+    /// Finish an `autonomous` rule's draft: safe proposals and safe deliveries
+    /// run immediately through the outbox; consequential ones (unless
+    /// autonomous side effects are enabled) are queued for approval.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_autonomous_draft(
+        &self,
+        decision_id: &str,
+        rule: &Rule,
+        trigger: &Trigger,
+        draft: &Draft,
+        deliver: DeliverAction,
+        evidence: &[Evidence],
+        now: DateTime<Utc>,
+        reason: String,
+    ) -> Result<DecisionOutcome, AgencyError> {
+        self.ledger.touch_rule_fired(&rule.name, now).await?;
+        let mut queued_proposals = 0usize;
+        for proposal in &draft.proposals {
+            if self.allow_autonomous_side_effects || !proposal.is_consequential() {
+                let entry = self
+                    .queue_outbox(
+                        None,
+                        &rule.name,
+                        &trigger.id,
+                        &draft.title,
+                        &draft.body,
+                        proposal,
+                        now,
+                    )
+                    .await?;
+                if let OutboxAttempt::Failed {
+                    error,
+                    retry_scheduled_for,
+                } = self.attempt_outbox(&entry, now).await?
+                {
+                    return Ok(DecisionOutcome::Failed {
+                        reason: format!(
+                            "proposal ({}) failed: {}",
+                            proposal.kind(),
+                            outbox_failure_reason(&error, retry_scheduled_for)
+                        ),
+                    });
+                }
+            } else {
+                let (title, body) = proposal_approval_copy(proposal, &rule.name);
+                self.queue_suggestion(
+                    decision_id,
+                    rule,
+                    trigger,
+                    title,
+                    body,
+                    proposal.clone(),
+                    evidence,
+                    now,
+                )
+                .await?;
+                queued_proposals += 1;
             }
         }
+        let proposal_suffix = if queued_proposals > 0 {
+            format!("; {queued_proposals} proposal(s) queued for approval")
+        } else {
+            String::new()
+        };
+        if deliver.is_consequential() && !self.allow_autonomous_side_effects {
+            let approval = self
+                .queue_suggestion(
+                    decision_id,
+                    rule,
+                    trigger,
+                    draft.title.clone(),
+                    draft.body.clone(),
+                    deliver.clone(),
+                    evidence,
+                    now,
+                )
+                .await?;
+            return Ok(DecisionOutcome::Suggested {
+                approval_id: approval.id,
+                reason: format!(
+                    "{reason}; {} delivery requires approval{proposal_suffix}",
+                    deliver.kind()
+                ),
+            });
+        }
+        let kind = deliver.kind();
+        let entry = self
+            .queue_outbox(
+                None,
+                &rule.name,
+                &trigger.id,
+                &draft.title,
+                &draft.body,
+                &deliver,
+                now,
+            )
+            .await?;
+        // The cooldown already started when the draft was accepted, so a
+        // failed attempt's outbox retry does not race a duplicate trigger.
+        match self.attempt_outbox(&entry, now).await? {
+            OutboxAttempt::Delivered => {
+                let doc = delivered_feedback_doc(
+                    &rule.name,
+                    &trigger.id,
+                    kind,
+                    &draft.title,
+                    &draft.body,
+                    now,
+                );
+                if let Err(e) = self.memory.retain(doc).await {
+                    warn!(error = %e, "failed to retain delivery feedback");
+                }
+                Ok(DecisionOutcome::Notified {
+                    title: draft.title.clone(),
+                })
+            }
+            OutboxAttempt::Failed {
+                error,
+                retry_scheduled_for,
+            } => Ok(DecisionOutcome::Failed {
+                reason: outbox_failure_reason(&error, retry_scheduled_for),
+            }),
+        }
+    }
+
+    /// Queue a `managed` rule's draft and every proposal it produced as inbox
+    /// approvals.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_managed_draft(
+        &self,
+        decision_id: &str,
+        rule: &Rule,
+        trigger: &Trigger,
+        draft: &Draft,
+        deliver: DeliverAction,
+        evidence: &[Evidence],
+        now: DateTime<Utc>,
+        reason: String,
+    ) -> Result<DecisionOutcome, AgencyError> {
+        let approval = self
+            .queue_suggestion(
+                decision_id,
+                rule,
+                trigger,
+                draft.title.clone(),
+                draft.body.clone(),
+                deliver,
+                evidence,
+                now,
+            )
+            .await?;
+        let mut queued = 0usize;
+        for proposal in &draft.proposals {
+            let (title, body) = proposal_approval_copy(proposal, &rule.name);
+            self.queue_suggestion(
+                decision_id,
+                rule,
+                trigger,
+                title,
+                body,
+                proposal.clone(),
+                evidence,
+                now,
+            )
+            .await?;
+            queued += 1;
+        }
+        self.ledger.touch_rule_fired(&rule.name, now).await?;
+        let reason = if queued > 0 {
+            format!("{reason}; {queued} proposal(s) queued for approval")
+        } else {
+            reason
+        };
+        Ok(DecisionOutcome::Suggested {
+            approval_id: approval.id,
+            reason,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1087,6 +1252,52 @@ impl Drop for ApprovalClaim<'_> {
 }
 
 /// Build the concrete delivery for a rule's draft.
+/// A completed draft: the title, body, and any typed proposals the agent
+/// produced during its run.
+struct Draft {
+    title: String,
+    body: String,
+    proposals: Vec<DeliverAction>,
+}
+
+/// Human-readable approval copy for a queued proposal.
+fn proposal_approval_copy(proposal: &DeliverAction, rule_name: &str) -> (String, String) {
+    match proposal {
+        DeliverAction::CreateReminder {
+            title,
+            due_at,
+            notes,
+            source_document,
+            ..
+        } => {
+            let mut body = format!("Reminder due {}.", due_at.to_rfc3339());
+            if let Some(notes) = notes {
+                body.push_str(&format!("\n{notes}"));
+            }
+            if let Some(document) = source_document {
+                body.push_str(&format!("\nFrom memory document {document}."));
+            }
+            body.push_str(&format!("\nProposed by the \"{rule_name}\" rule."));
+            (format!("Create reminder: {title}"), body)
+        }
+        other => (
+            format!("Proposed {} action from \"{rule_name}\"", other.kind()),
+            format!(
+                "The \"{rule_name}\" rule proposed a {} action that needs your approval.",
+                other.kind()
+            ),
+        ),
+    }
+}
+
+/// Failure reason for an outbox attempt, noting whether a retry is scheduled.
+fn outbox_failure_reason(error: &str, retry_scheduled_for: Option<DateTime<Utc>>) -> String {
+    match retry_scheduled_for {
+        Some(next) => format!("{error}; retry scheduled for {}", next.to_rfc3339()),
+        None => format!("{error}; gave up after {OUTBOX_MAX_ATTEMPTS} attempts"),
+    }
+}
+
 /// Apply the learning adjustment to a copy of the rule (never mutates the
 /// loaded rule): a rejection streak downgrades `autonomous` to `managed` for
 /// this evaluation.
@@ -1262,6 +1473,7 @@ mod tests {
         answer: String,
         requests: Mutex<Vec<AgentRunRequest>>,
         fail: bool,
+        proposals: Vec<DeliverAction>,
     }
 
     impl FakeAgent {
@@ -1270,6 +1482,7 @@ mod tests {
                 answer: answer.to_string(),
                 requests: Mutex::new(Vec::new()),
                 fail: false,
+                proposals: Vec::new(),
             }
         }
 
@@ -1278,7 +1491,13 @@ mod tests {
                 answer: String::new(),
                 requests: Mutex::new(Vec::new()),
                 fail: true,
+                proposals: Vec::new(),
             }
+        }
+
+        fn with_proposals(mut self, proposals: Vec<DeliverAction>) -> Self {
+            self.proposals = proposals;
+            self
         }
 
         fn requests(&self) -> Vec<AgentRunRequest> {
@@ -1296,6 +1515,7 @@ mod tests {
             Ok(AgentRunOutput {
                 text: self.answer.clone(),
                 tool_calls: 2,
+                proposals: self.proposals.clone(),
             })
         }
     }
@@ -2225,6 +2445,196 @@ body = "{{time}}"
         record_rejected_approvals(&fx.engine, "flight.prep", 2).await;
         let records = fx.engine.process_trigger(&trigger).await.unwrap();
         assert_eq!(records[0].outcome, "suggested");
+    }
+
+    fn reminder_proposal(title: &str) -> DeliverAction {
+        DeliverAction::CreateReminder {
+            title: title.into(),
+            due_at: now() + chrono::Duration::days(3),
+            notes: Some("Before flying".into()),
+            source_document: None,
+            source: "rule:flight.agent".into(),
+        }
+    }
+
+    const MANAGED_AGENT_RULE: &str = r#"
+name = "flight.agent"
+[trigger]
+kind = "event_upcoming"
+within = "24h"
+[policy]
+mode = "managed"
+[action]
+type = "agent_run"
+goal = "Draft a brief"
+max_turns = 3
+"#;
+
+    const AUTO_AGENT_RULE: &str = r#"
+name = "flight.agent"
+[trigger]
+kind = "event_upcoming"
+within = "24h"
+[policy]
+mode = "autonomous"
+[action]
+type = "agent_run"
+goal = "Draft a brief"
+max_turns = 3
+"#;
+
+    async fn engine_with_proposals(
+        rule: &str,
+        proposals: Vec<DeliverAction>,
+    ) -> (AgencyEngine, Arc<RecordingDeliverer>, Ledger) {
+        let memory = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let deliverer = Arc::new(RecordingDeliverer::new());
+        let rules = RuleSet::new(vec![RuleSet::parse_rule(rule).unwrap()]).unwrap();
+        let agent = FakeAgent::new("Draft brief.").with_proposals(proposals);
+        let engine = AgencyEngine::new(
+            memory,
+            ledger.clone(),
+            rules,
+            Arc::new(agent),
+            deliverer.clone(),
+            Arc::new(FixedClock::utc(now())),
+        );
+        (engine, deliverer, ledger)
+    }
+
+    #[tokio::test]
+    async fn managed_rule_queues_agent_proposals_for_approval() {
+        let (engine, deliverer, ledger) =
+            engine_with_proposals(MANAGED_AGENT_RULE, vec![reminder_proposal("Check visa")]).await;
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "suggested");
+        assert!(
+            records[0]
+                .reason
+                .contains("1 proposal(s) queued for approval"),
+            "{}",
+            records[0].reason
+        );
+        assert!(
+            deliverer.actions().is_empty(),
+            "managed proposals wait for approval"
+        );
+        assert!(ledger.reminders(false, 10).await.unwrap().is_empty());
+
+        let pending = engine.pending_approvals().await.unwrap();
+        assert_eq!(pending.len(), 2, "suggestion + reminder proposal");
+        let reminder_approval = pending
+            .iter()
+            .find(|approval| approval.deliver.kind() == "create_reminder")
+            .expect("reminder proposal approval");
+        assert_eq!(reminder_approval.title, "Create reminder: Check visa");
+        assert!(
+            reminder_approval.body.contains("Before flying"),
+            "{}",
+            reminder_approval.body
+        );
+        assert!(
+            reminder_approval.body.contains("flight.agent"),
+            "{}",
+            reminder_approval.body
+        );
+
+        let executed = engine.approve(&reminder_approval.id).await.unwrap();
+        assert_eq!(executed.status, ApprovalStatus::Executed);
+        assert_eq!(deliverer.actions(), vec![reminder_proposal("Check visa")]);
+    }
+
+    #[tokio::test]
+    async fn autonomous_rule_applies_safe_agent_proposals_then_delivers_main() {
+        let (engine, deliverer, _ledger) =
+            engine_with_proposals(AUTO_AGENT_RULE, vec![reminder_proposal("Check visa")]).await;
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "notified");
+        let actions = deliverer.actions();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0], reminder_proposal("Check visa"));
+        assert!(matches!(actions[1], DeliverAction::Notify { .. }));
+        assert!(engine.pending_approvals().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn autonomous_rule_queues_consequential_proposals_for_approval() {
+        let ha = DeliverAction::HomeAssistant {
+            service: "notify.phone".into(),
+            data: serde_json::json!({ "message": "hi" }),
+        };
+        let (engine, deliverer, _ledger) =
+            engine_with_proposals(AUTO_AGENT_RULE, vec![ha.clone()]).await;
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "notified");
+        assert!(
+            deliverer
+                .actions()
+                .iter()
+                .all(|action| !matches!(action, DeliverAction::HomeAssistant { .. })),
+            "consequential proposals must not run without approval"
+        );
+        let pending = engine.pending_approvals().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].deliver, ha);
+
+        // With autonomous side effects enabled the proposal runs immediately.
+        let (engine, deliverer, _ledger) =
+            engine_with_proposals(AUTO_AGENT_RULE, vec![ha.clone()]).await;
+        let engine = engine.with_autonomous_side_effects(true);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "notified");
+        assert!(engine.pending_approvals().await.unwrap().is_empty());
+        assert!(
+            deliverer
+                .actions()
+                .iter()
+                .any(|action| matches!(action, DeliverAction::HomeAssistant { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_reports_agent_proposals_and_gating() {
+        let trigger = flight_trigger(5);
+        let (engine, _, _) =
+            engine_with_proposals(MANAGED_AGENT_RULE, vec![reminder_proposal("Check visa")]).await;
+        let rule = RuleSet::parse_rule(MANAGED_AGENT_RULE).unwrap();
+        let report = engine.dry_run(&rule, &trigger, true).await.unwrap();
+        assert_eq!(report.outcome, "would_manage");
+        assert_eq!(report.proposals, vec![reminder_proposal("Check visa")]);
+        assert!(
+            report.reason.contains("proposal(s) queued for approval"),
+            "{}",
+            report.reason
+        );
+
+        let (engine, _, _) =
+            engine_with_proposals(AUTO_AGENT_RULE, vec![reminder_proposal("Check visa")]).await;
+        let rule = RuleSet::parse_rule(AUTO_AGENT_RULE).unwrap();
+        let report = engine.dry_run(&rule, &trigger, true).await.unwrap();
+        assert_eq!(report.outcome, "would_autonomous");
+        assert_eq!(report.proposals.len(), 1);
+
+        let ha = DeliverAction::HomeAssistant {
+            service: "notify.phone".into(),
+            data: serde_json::json!({ "message": "hi" }),
+        };
+        let (engine, _, _) = engine_with_proposals(AUTO_AGENT_RULE, vec![ha]).await;
+        let report = engine.dry_run(&rule, &trigger, true).await.unwrap();
+        assert_eq!(report.outcome, "would_manage");
+        assert!(
+            report.reason.contains("proposal(s) require approval"),
+            "{}",
+            report.reason
+        );
     }
 
     #[tokio::test]

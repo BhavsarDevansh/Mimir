@@ -63,6 +63,24 @@ pub enum DeliverAction {
         /// Why the memory should be forgotten (shown in the inbox).
         reason: String,
     },
+    /// Create an internal reminder. Produced by the agent's `create_reminder`
+    /// tool during a rule run and routed through that rule's policy (created
+    /// automatically for `autonomous` rules, queued in the inbox for
+    /// `managed` rules).
+    CreateReminder {
+        /// Reminder title.
+        title: String,
+        /// When it is due (UTC).
+        due_at: DateTime<Utc>,
+        /// Optional notes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
+        /// Optional Hindsight document the reminder came from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_document: Option<String>,
+        /// Provenance label (e.g. `rule:flight.prep`).
+        source: String,
+    },
 }
 
 impl DeliverAction {
@@ -74,6 +92,7 @@ impl DeliverAction {
             Self::CalendarEvent { .. } => "calendar_event",
             Self::HomeAssistant { .. } => "home_assistant",
             Self::MemoryForget { .. } => "memory_forget",
+            Self::CreateReminder { .. } => "create_reminder",
         }
     }
 
@@ -81,12 +100,12 @@ impl DeliverAction {
     /// requires the user's approval in an `autonomous` rule unless autonomous
     /// side effects are explicitly enabled.
     ///
-    /// Notifications, email draft files and future internal reminders are
-    /// safe; Home Assistant service calls and CalDAV event creation are
-    /// consequential.
+    /// Notifications, email draft files and internal reminders are safe;
+    /// Home Assistant service calls, CalDAV event creation and memory
+    /// deletion are consequential.
     pub fn is_consequential(&self) -> bool {
         match self {
-            Self::Notify { .. } | Self::EmailDraft { .. } => false,
+            Self::Notify { .. } | Self::EmailDraft { .. } | Self::CreateReminder { .. } => false,
             Self::CalendarEvent { .. } | Self::HomeAssistant { .. } | Self::MemoryForget { .. } => {
                 true
             }
@@ -248,12 +267,17 @@ pub struct AgentRunRequest {
 }
 
 /// The result of a bounded agent run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AgentRunOutput {
     /// The final answer text.
     pub text: String,
     /// Number of tool calls made.
     pub tool_calls: usize,
+    /// Typed proposals produced by side-effecting tools during the run
+    /// (e.g. `create_reminder`). The engine routes them through the rule's
+    /// policy: safe outcomes apply automatically for `autonomous` rules and
+    /// queue in the inbox for approval otherwise.
+    pub proposals: Vec<DeliverAction>,
 }
 
 /// Runs a bounded agent.

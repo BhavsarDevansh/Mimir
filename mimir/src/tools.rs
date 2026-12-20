@@ -139,6 +139,91 @@ impl CreateReminderTool {
     }
 }
 
+const REMINDER_TOOL_DESCRIPTION: &str = "Create an internal reminder that Mimir will surface at the due time. Use it when the user asks to be reminded (e.g. 'remind me in 3 days') or when you spot a follow-up worth scheduling. Give either `due_at` (RFC 3339) or `in` (a duration from now such as '3d' or '2h 30m').";
+
+fn reminder_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": { "type": "string", "description": "What to remind the user about (one short line)." },
+            "due_at": { "type": "string", "description": "When the reminder is due, in RFC 3339 (UTC or with offset). Use either due_at or in." },
+            "in": { "type": "string", "description": "Delay from now as a duration, e.g. '3d', '6h', '2h 30m'. Use either due_at or in." },
+            "notes": { "type": "string", "description": "Optional extra details to include with the reminder." },
+            "source_document": { "type": "string", "description": "Optional memory document id this reminder came from (provenance)." }
+        },
+        "required": ["title"],
+        "additionalProperties": false
+    })
+}
+
+struct ReminderFields {
+    title: String,
+    due_at: DateTime<Utc>,
+    notes: Option<String>,
+    source_document: Option<String>,
+}
+
+/// Parse and validate the `create_reminder` arguments (shared by the direct
+/// chat tool and the proposal tool used inside rule runs).
+fn parse_reminder_fields(args: &Value, now: DateTime<Utc>) -> Result<ReminderFields, ToolError> {
+    let title = required_text(args, "title")?;
+    let due_raw = args
+        .get("due_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let in_raw = args
+        .get("in")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let due_at = match (due_raw, in_raw) {
+        (Some(_), Some(_)) => {
+            return Err(ToolError::InvalidArgs(
+                "provide either `due_at` or `in`, not both".into(),
+            ));
+        }
+        (None, None) => {
+            return Err(ToolError::InvalidArgs(
+                "provide `due_at` (RFC 3339) or `in` (a duration such as \"3d\")".into(),
+            ));
+        }
+        (Some(raw), None) => DateTime::parse_from_rfc3339(raw)
+            .map(|value| value.with_timezone(&Utc))
+            .map_err(|e| ToolError::InvalidArgs(format!("invalid `due_at`: {e}")))?,
+        (None, Some(raw)) => {
+            let duration = parse_duration(raw)
+                .map_err(|e| ToolError::InvalidArgs(format!("invalid `in`: {e}")))?;
+            if duration.is_zero() {
+                return Err(ToolError::InvalidArgs(
+                    "`in` must be a positive duration".into(),
+                ));
+            }
+            let delta = TimeDelta::from_std(duration)
+                .map_err(|e| ToolError::InvalidArgs(format!("invalid `in`: {e}")))?;
+            if delta > TimeDelta::days(MAX_REMINDER_HORIZON_DAYS) {
+                return Err(ToolError::InvalidArgs(
+                    "`in` is more than five years ahead".into(),
+                ));
+            }
+            now + delta
+        }
+    };
+    let notes = args.get("notes").and_then(Value::as_str);
+    let source_document = args.get("source_document").and_then(Value::as_str);
+    let validated =
+        Reminder::new(title, due_at, "tool", notes, source_document, now).map_err(|e| match e {
+            AgencyError::InvalidInput(message) => ToolError::InvalidArgs(message),
+            other => ToolError::Failed(other.to_string()),
+        })?;
+    Ok(ReminderFields {
+        title: validated.title,
+        due_at: validated.due_at,
+        notes: validated.notes,
+        source_document: validated.source_document,
+    })
+}
+
 #[async_trait]
 impl Tool for CreateReminderTool {
     fn name(&self) -> &str {
@@ -146,77 +231,25 @@ impl Tool for CreateReminderTool {
     }
 
     fn description(&self) -> &str {
-        "Create an internal reminder that Mimir will surface at the due time. Use it when the user asks to be reminded (e.g. 'remind me in 3 days') or when you spot a follow-up worth scheduling. Give either `due_at` (RFC 3339) or `in` (a duration from now such as '3d' or '2h 30m')."
+        REMINDER_TOOL_DESCRIPTION
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "title": { "type": "string", "description": "What to remind the user about (one short line)." },
-                "due_at": { "type": "string", "description": "When the reminder is due, in RFC 3339 (UTC or with offset). Use either due_at or in." },
-                "in": { "type": "string", "description": "Delay from now as a duration, e.g. '3d', '6h', '2h 30m'. Use either due_at or in." },
-                "notes": { "type": "string", "description": "Optional extra details to include with the reminder." },
-                "source_document": { "type": "string", "description": "Optional memory document id this reminder came from (provenance)." }
-            },
-            "required": ["title"],
-            "additionalProperties": false
-        })
+        reminder_parameters()
     }
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let now = Utc::now();
-        let title = required_text(&args, "title")?;
-        let due_raw = args
-            .get("due_at")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let in_raw = args
-            .get("in")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let due_at = match (due_raw, in_raw) {
-            (Some(_), Some(_)) => {
-                return Err(ToolError::InvalidArgs(
-                    "provide either `due_at` or `in`, not both".into(),
-                ));
-            }
-            (None, None) => {
-                return Err(ToolError::InvalidArgs(
-                    "provide `due_at` (RFC 3339) or `in` (a duration such as \"3d\")".into(),
-                ));
-            }
-            (Some(raw), None) => DateTime::parse_from_rfc3339(raw)
-                .map(|value| value.with_timezone(&Utc))
-                .map_err(|e| ToolError::InvalidArgs(format!("invalid `due_at`: {e}")))?,
-            (None, Some(raw)) => {
-                let duration = parse_duration(raw)
-                    .map_err(|e| ToolError::InvalidArgs(format!("invalid `in`: {e}")))?;
-                if duration.is_zero() {
-                    return Err(ToolError::InvalidArgs(
-                        "`in` must be a positive duration".into(),
-                    ));
-                }
-                let delta = TimeDelta::from_std(duration)
-                    .map_err(|e| ToolError::InvalidArgs(format!("invalid `in`: {e}")))?;
-                if delta > TimeDelta::days(MAX_REMINDER_HORIZON_DAYS) {
-                    return Err(ToolError::InvalidArgs(
-                        "`in` is more than five years ahead".into(),
-                    ));
-                }
-                now + delta
-            }
-        };
-        let notes = args.get("notes").and_then(Value::as_str);
-        let source_document = args.get("source_document").and_then(Value::as_str);
-        let reminder = Reminder::new(title, due_at, "tool", notes, source_document, now).map_err(
-            |e| match e {
-                AgencyError::InvalidInput(message) => ToolError::InvalidArgs(message),
-                other => ToolError::Failed(other.to_string()),
-            },
-        )?;
+        let fields = parse_reminder_fields(&args, now)?;
+        let reminder = Reminder::new(
+            &fields.title,
+            fields.due_at,
+            "tool",
+            fields.notes.as_deref(),
+            fields.source_document.as_deref(),
+            now,
+        )
+        .map_err(|e| ToolError::Failed(e.to_string()))?;
         self.ledger
             .create_reminder(&reminder)
             .await
@@ -224,6 +257,76 @@ impl Tool for CreateReminderTool {
         Ok(format!(
             "Reminder {} created: \"{}\" due {}.",
             reminder.id,
+            reminder.title,
+            reminder.due_at.to_rfc3339()
+        ))
+    }
+}
+
+/// Records `create_reminder` calls as typed proposals instead of creating
+/// reminders directly. Used inside rule agent runs so the engine can route the
+/// proposals through the rule's policy (auto-apply for `autonomous` rules, the
+/// inbox for `managed` rules).
+pub struct ProposedCreateReminderTool {
+    proposals: std::sync::Arc<std::sync::Mutex<Vec<DeliverAction>>>,
+    rule_name: String,
+}
+
+impl ProposedCreateReminderTool {
+    /// Build the proposal tool over a shared proposal buffer for `rule_name`.
+    pub fn new(
+        proposals: std::sync::Arc<std::sync::Mutex<Vec<DeliverAction>>>,
+        rule_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            proposals,
+            rule_name: rule_name.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ProposedCreateReminderTool {
+    fn name(&self) -> &str {
+        TOOL_CREATE_REMINDER
+    }
+
+    fn description(&self) -> &str {
+        REMINDER_TOOL_DESCRIPTION
+    }
+
+    fn parameters(&self) -> Value {
+        reminder_parameters()
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let now = Utc::now();
+        let fields = parse_reminder_fields(&args, now)?;
+        let source = format!("rule:{}", self.rule_name);
+        let reminder = Reminder::new(
+            &fields.title,
+            fields.due_at,
+            &source,
+            fields.notes.as_deref(),
+            fields.source_document.as_deref(),
+            now,
+        )
+        .map_err(|e| match e {
+            AgencyError::InvalidInput(message) => ToolError::InvalidArgs(message),
+            other => ToolError::Failed(other.to_string()),
+        })?;
+        self.proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(DeliverAction::CreateReminder {
+                title: reminder.title.clone(),
+                due_at: reminder.due_at,
+                notes: reminder.notes.clone(),
+                source_document: reminder.source_document.clone(),
+                source,
+            });
+        Ok(format!(
+            "Reminder proposal recorded: \"{}\" due {}. It will be created according to this rule's policy (automatically for an autonomous rule, or after the user approves it for a managed rule).",
             reminder.title,
             reminder.due_at.to_rfc3339()
         ))
@@ -713,5 +816,44 @@ mod tests {
 
         let none = tool.call(json!({"query": "zebra"})).await.unwrap();
         assert_eq!(none, "No matching emails.");
+    }
+
+    #[tokio::test]
+    async fn proposed_create_reminder_records_a_typed_proposal_instead_of_creating() {
+        let proposals = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tool = ProposedCreateReminderTool::new(proposals.clone(), "flight.prep");
+        let out = tool
+            .call(json!({"title": "Check visa", "in": "3d", "notes": "Before flying"}))
+            .await
+            .unwrap();
+        assert!(out.contains("Reminder proposal recorded"), "{out}");
+        let recorded = {
+            let guard = proposals.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            guard.clone()
+        };
+        match &recorded[0] {
+            DeliverAction::CreateReminder {
+                title,
+                due_at,
+                notes,
+                source,
+                ..
+            } => {
+                assert_eq!(title, "Check visa");
+                assert_eq!(notes.as_deref(), Some("Before flying"));
+                assert_eq!(source, "rule:flight.prep");
+                let expected = Utc::now() + TimeDelta::days(3);
+                assert!((*due_at - expected).num_seconds().abs() < 30);
+            }
+            other => panic!("expected create_reminder proposal, got {other:?}"),
+        }
+        // Invalid arguments do not record a proposal.
+        let err = tool
+            .call(json!({"title": "x", "in": "0s"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArgs(_)));
+        assert_eq!(proposals.lock().unwrap().len(), 1);
     }
 }

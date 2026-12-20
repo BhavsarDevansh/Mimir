@@ -58,7 +58,7 @@ Both work without the daemon; they need only the config and Hindsight.
 
 | Command | Description |
 |---|---|
-| `mimir calendar sync --url <caldav-url> (--username u --password-env VAR \| --token-env VAR) [--account default] [--full]` | Run a CalDAV sync-collection (incremental via a per-account sync token stored in the ledger; `--full` ignores it), retain/import changed events via the daemon, and propagate server-reported deletions (the stored record and its Hindsight document are removed). Cancelled events tombstone their stored record the same way. Credentials are read from environment variables. |
+| `mimir calendar sync --url <caldav-url> (--username u --password-env VAR \| --token-env VAR) [--account default] [--full]` | Run a CalDAV sync-collection (incremental via a per-account sync token stored in the ledger; `--full` ignores it), retain/import changed events via the daemon, and propagate server-reported deletions (the stored record and its Hindsight document are removed). Cancelled events tombstone their stored record the same way; recurring VEVENTs are folded into one series record (with EXDATEs and RECURRENCE-ID overrides) whose occurrences the scheduler expands. Credentials are read from environment variables. |
 | `mimir calendar import <file.ics> [--account default]` | Parse an `.ics` file, retain each event's document via the daemon, store the typed event record. Cancelled events tombstone a stored record with the same id (and remove its memory document). |
 | `mimir calendar parse <file.ics> [--account default] [--json]` | Parse and print the events without the daemon. |
 | `mimir events [--json]` | List stored calendar events. |

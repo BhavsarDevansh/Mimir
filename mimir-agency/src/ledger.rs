@@ -144,6 +144,9 @@ const SCHEMA: &[&str] = &[
         description TEXT,
         status TEXT,
         recurrence_rule TEXT,
+        timezone TEXT,
+        exdates_json TEXT NOT NULL DEFAULT '[]',
+        overrides_json TEXT NOT NULL DEFAULT '[]',
         attendees_json TEXT NOT NULL DEFAULT '[]',
         organizer TEXT,
         event_kind TEXT NOT NULL,
@@ -213,33 +216,40 @@ impl Ledger {
 
     /// Add columns introduced after a ledger was first created.
     async fn migrate(pool: &SqlitePool) -> Result<(), AgencyError> {
-        let columns = sqlx::query("PRAGMA table_info(events)")
-            .fetch_all(pool)
-            .await?;
-        let has_href = columns.iter().any(|row| {
-            row.try_get::<String, _>("name")
-                .is_ok_and(|name| name == "href")
-        });
-        if !has_href {
+        const COLUMN_MIGRATIONS: &[(&str, &str)] = &[
+            ("href", "ALTER TABLE events ADD COLUMN href TEXT"),
+            ("timezone", "ALTER TABLE events ADD COLUMN timezone TEXT"),
+            (
+                "exdates_json",
+                "ALTER TABLE events ADD COLUMN exdates_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "overrides_json",
+                "ALTER TABLE events ADD COLUMN overrides_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+        ];
+        for (column, ddl) in COLUMN_MIGRATIONS {
+            if Self::has_event_column(pool, column).await? {
+                continue;
+            }
             // Another process (daemon vs CLI) may migrate concurrently; if the
-            // column appeared meanwhile, the re-check below accepts it.
-            let altered = sqlx::raw_sql("ALTER TABLE events ADD COLUMN href TEXT")
-                .execute(pool)
-                .await;
-            if altered.is_err() {
-                let columns = sqlx::query("PRAGMA table_info(events)")
-                    .fetch_all(pool)
-                    .await?;
-                let now_has_href = columns.iter().any(|row| {
-                    row.try_get::<String, _>("name")
-                        .is_ok_and(|name| name == "href")
-                });
-                if !now_has_href {
-                    altered?;
-                }
+            // column appeared meanwhile, the re-check accepts it.
+            let altered = sqlx::raw_sql(*ddl).execute(pool).await;
+            if altered.is_err() && !Self::has_event_column(pool, column).await? {
+                altered?;
             }
         }
         Ok(())
+    }
+
+    async fn has_event_column(pool: &SqlitePool, column: &str) -> Result<bool, AgencyError> {
+        let columns = sqlx::query("PRAGMA table_info(events)")
+            .fetch_all(pool)
+            .await?;
+        Ok(columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == column)
+        }))
     }
 
     /// Open (creating if missing) the ledger at `path`.
@@ -287,12 +297,16 @@ impl Ledger {
     ) -> Result<(), AgencyError> {
         let attendees = serde_json::to_string(&event.attendees)
             .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        let exdates = serde_json::to_string(&event.exdates)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        let overrides = serde_json::to_string(&event.overrides)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
         sqlx::query(
             "INSERT INTO events (
                 id, account, source, key, href, uid, title, starts_at, ends_at, location,
-                description, status, recurrence_rule, attendees_json, organizer,
-                event_kind, document_id, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                description, status, recurrence_rule, timezone, exdates_json, overrides_json,
+                attendees_json, organizer, event_kind, document_id, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                 account=excluded.account, source=excluded.source, key=excluded.key,
                 href=excluded.href, uid=excluded.uid, title=excluded.title,
@@ -300,6 +314,9 @@ impl Ledger {
                 ends_at=excluded.ends_at, location=excluded.location,
                 description=excluded.description, status=excluded.status,
                 recurrence_rule=excluded.recurrence_rule,
+                timezone=excluded.timezone,
+                exdates_json=excluded.exdates_json,
+                overrides_json=excluded.overrides_json,
                 attendees_json=excluded.attendees_json, organizer=excluded.organizer,
                 event_kind=excluded.event_kind, document_id=excluded.document_id,
                 updated_at=excluded.updated_at,
@@ -321,6 +338,9 @@ impl Ledger {
         .bind(&event.description)
         .bind(&event.status)
         .bind(&event.recurrence_rule)
+        .bind(&event.timezone)
+        .bind(exdates)
+        .bind(overrides)
         .bind(attendees)
         .bind(&event.organizer)
         .bind(event.event_kind.as_str())
@@ -334,6 +354,12 @@ impl Ledger {
     fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<CalendarEvent, AgencyError> {
         let attendees_json: String = row.try_get("attendees_json")?;
         let attendees: Vec<String> = serde_json::from_str(&attendees_json)
+            .map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        let exdates_json: String = row.try_get("exdates_json")?;
+        let exdates: Vec<DateTime<Utc>> =
+            serde_json::from_str(&exdates_json).map_err(|e| AgencyError::Ledger(e.to_string()))?;
+        let overrides_json: String = row.try_get("overrides_json")?;
+        let overrides: Vec<crate::event::EventOverride> = serde_json::from_str(&overrides_json)
             .map_err(|e| AgencyError::Ledger(e.to_string()))?;
         let kind_raw: String = row.try_get("event_kind")?;
         let event_kind = EventKind::parse(&kind_raw).unwrap_or(EventKind::Appointment);
@@ -351,6 +377,9 @@ impl Ledger {
             description: row.try_get("description")?,
             status: row.try_get("status")?,
             recurrence_rule: row.try_get("recurrence_rule")?,
+            timezone: row.try_get("timezone")?,
+            exdates,
+            overrides,
             attendees,
             organizer: row.try_get("organizer")?,
             event_kind,
@@ -398,7 +427,9 @@ impl Ledger {
         Ok(result.rows_affected() == 1)
     }
 
-    /// Upcoming, not-yet-triggered, non-cancelled events within the window.
+    /// Non-cancelled events the scheduler should look at: not-yet-triggered
+    /// one-offs starting inside the window, plus every recurring series (the
+    /// caller expands its occurrences inside the window).
     pub async fn due_event_triggers(
         &self,
         now: DateTime<Utc>,
@@ -406,12 +437,13 @@ impl Ledger {
     ) -> Result<Vec<CalendarEvent>, AgencyError> {
         let rows = sqlx::query(
             "SELECT * FROM events
-             WHERE triggered_at IS NULL
-               AND starts_at > ?
-               AND starts_at <= ?
-               AND (status IS NULL OR UPPER(status) != 'CANCELLED')
+             WHERE (status IS NULL OR UPPER(status) != 'CANCELLED')
+               AND (
+                 (triggered_at IS NULL AND starts_at > ? AND starts_at <= ?)
+                 OR recurrence_rule IS NOT NULL
+               )
              ORDER BY starts_at ASC
-             LIMIT 50",
+             LIMIT 200",
         )
         .bind(fmt_ts(now))
         .bind(fmt_ts(until))
@@ -420,13 +452,16 @@ impl Ledger {
         rows.iter().map(Self::row_to_event).collect()
     }
 
-    /// Mark an event's upcoming trigger as emitted.
+    /// Mark a one-off event's upcoming trigger as emitted.
+    ///
+    /// Recurring series are left alone: each occurrence is deduped by its
+    /// trigger key instead of by a single `triggered_at` flag.
     pub async fn mark_event_triggered(
         &self,
         event_id: &str,
         at: DateTime<Utc>,
     ) -> Result<(), AgencyError> {
-        sqlx::query("UPDATE events SET triggered_at = ? WHERE id = ?")
+        sqlx::query("UPDATE events SET triggered_at = ? WHERE id = ? AND recurrence_rule IS NULL")
             .bind(fmt_ts(at))
             .bind(event_id)
             .execute(&self.pool)
@@ -834,6 +869,9 @@ mod tests {
             description: None,
             status: None,
             recurrence_rule: None,
+            tzid: None,
+            recurrence_id: None,
+            exdates: vec![],
             attendees: vec!["Alice".into()],
             organizer: None,
         };
@@ -923,6 +961,9 @@ mod tests {
             description: None,
             status: None,
             recurrence_rule: None,
+            tzid: None,
+            recurrence_id: None,
+            exdates: vec![],
             attendees: vec![],
             organizer: None,
         };
@@ -947,6 +988,51 @@ mod tests {
         assert!(ledger.delete_event(&event.id).await.unwrap());
         assert!(!ledger.delete_event(&event.id).await.unwrap());
         assert!(ledger.event_by_id(&event.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn recurring_event_fields_round_trip_and_stay_due() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-19T12:00:00Z");
+        let mut event = sample_event("series-1", "2026-12-21T09:00:00Z");
+        event.recurrence_rule = Some("FREQ=WEEKLY;BYDAY=MO".into());
+        event.timezone = Some("Pacific/Auckland".into());
+        event.exdates = vec![at("2026-12-28T09:00:00Z")];
+        event.overrides = vec![crate::event::EventOverride {
+            recurrence_id: at("2027-01-04T09:00:00Z"),
+            starts_at: at("2027-01-05T10:00:00Z"),
+            ends_at: Some(at("2027-01-05T10:45:00Z")),
+            title: "Standup (moved)".into(),
+            location: None,
+            status: Some("CONFIRMED".into()),
+        }];
+        ledger.upsert_event(&event, now).await.unwrap();
+
+        let stored = ledger.event_by_id(&event.id).await.unwrap().unwrap();
+        assert_eq!(stored, event);
+        assert_eq!(stored.timezone.as_deref(), Some("Pacific/Auckland"));
+        assert_eq!(stored.exdates.len(), 1);
+        assert_eq!(stored.overrides.len(), 1);
+
+        // Marking a recurring master triggered does not stop it being due: its
+        // occurrences are deduped per occurrence instead.
+        ledger.mark_event_triggered(&event.id, now).await.unwrap();
+        let due = ledger
+            .due_event_triggers(now, at("2026-12-21T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+
+        // A one-off event in the past stays out of the window after marking.
+        let one_off = sample_event("one-off", "2026-12-20T09:00:00Z");
+        ledger.upsert_event(&one_off, now).await.unwrap();
+        ledger.mark_event_triggered(&one_off.id, now).await.unwrap();
+        let due = ledger
+            .due_event_triggers(now, at("2026-12-21T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1, "only the recurring master remains due");
+        assert_eq!(due[0].id, event.id);
     }
 
     #[tokio::test]

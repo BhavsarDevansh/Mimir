@@ -862,6 +862,84 @@ body = "Fired at {{time}} on {{date}}"
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn recurring_calendar_event_import_fires_once_per_occurrence() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    std::fs::write(
+        rules_dir.join("event_ping.toml"),
+        r#"
+name = "event.ping"
+[trigger]
+kind = "event_upcoming"
+within = "24h"
+[policy]
+mode = "notify"
+[action]
+type = "notify"
+title = "Soon: {{title}}"
+body = "Starts {{date}} {{time}}"
+"#,
+    )
+    .unwrap();
+
+    // First occurrence in two hours, repeating daily (three occurrences).
+    let start = Utc::now() + ChronoDuration::hours(2);
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:recurring-1\r\nSUMMARY:Daily check-in\r\nDTSTART:{}\r\nDTEND:{}\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        start.format("%Y%m%dT%H%M%SZ"),
+        (start + ChronoDuration::minutes(30)).format("%Y%m%dT%H%M%SZ"),
+    );
+    let path = dir.path().join("recurring.ics");
+    std::fs::write(&path, ics).unwrap();
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+    let out = run_mimir(&config, &["calendar", "import", path.to_str().unwrap()]).await;
+    assert!(out.status.success(), "import failed: {}", stderr(&out));
+
+    // The scheduler expands the recurring event: exactly one occurrence lies
+    // inside the 24-hour look-ahead window.
+    let mut fired = false;
+    for _ in 0..50 {
+        let out = run_mimir(&config, &["decisions", "--json"]).await;
+        if out.status.success() {
+            let decisions = json_output(&out).await;
+            if decisions.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|d| d["rule_name"] == "event.ping" && d["outcome"] == "notified")
+            }) {
+                fired = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(fired, "recurring event occurrence should trigger the rule");
+
+    // Further ticks in the same window do not duplicate that occurrence.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let out = run_mimir(&config, &["decisions", "--json"]).await;
+    let decisions = json_output(&out).await;
+    let count = decisions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["rule_name"] == "event.ping")
+        .count();
+    assert_eq!(count, 1, "one decision per occurrence: {decisions}");
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reload_command_loads_a_new_rule_file() {
     let server = MockServer::start().await;
     mount_backend(&server).await;

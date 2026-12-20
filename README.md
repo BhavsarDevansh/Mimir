@@ -40,7 +40,6 @@ The reactive side — `mimir run "…"` and `mimir chat` — runs the same bound
 
 The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The next major steps:
 
-- **Recurring calendar events** — expand RRULE occurrences so recurring events trigger each time.
 - **Real actions beyond notifications** — CalDAV write-back, email drafts, Home Assistant.
 - **Ledger retention** — prune processed triggers, old webhook events, and stale decisions.
 - **Setup and ergonomics** — smoother `mimir init` and webhook wiring, rule dry-runs, richer example rules.

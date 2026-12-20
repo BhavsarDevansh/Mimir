@@ -833,12 +833,15 @@ async fn cmd_calendar(config_arg: Option<&PathBuf>, command: CalendarCommand) ->
                 let Some(ical) = &resource.calendar_data else {
                     continue;
                 };
-                for raw in parse_icalendar(ical, &resource.href, resource.etag.as_deref()) {
-                    if let Some(event) =
-                        CalendarEvent::from_vevent(&raw.vevent, &account, Some(&raw.href))
-                    {
-                        by_id.insert(event.id.clone(), event);
-                    }
+                let vevents: Vec<_> =
+                    parse_icalendar(ical, &resource.href, resource.etag.as_deref())
+                        .into_iter()
+                        .map(|raw| raw.vevent)
+                        .collect();
+                for event in
+                    mimir_agency::events_from_vevents(&vevents, &account, Some(&resource.href))
+                {
+                    by_id.insert(event.id.clone(), event);
                 }
             }
             let events: Vec<CalendarEvent> = by_id.into_values().collect();

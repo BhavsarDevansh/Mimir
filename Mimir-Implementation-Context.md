@@ -32,7 +32,6 @@ calendar `.ics` → typed `CalendarEvent` + Hindsight document (same stable id) 
 
 ## Known follow-ups
 
-- Recurring-event expansion: CalDAV sync stores one record per VEVENT (first occurrence); RRULEs are parsed and retained but occurrences are not expanded.
 - Additional deliver actions: calendar write-back, Home Assistant, email draft.
 - Richer webhook-driven standing rules (currently tag-subscription `memory_changed`).
 - Ledger pruning for long-lived installs (processed triggers, old webhook_events, and old decisions currently accumulate).

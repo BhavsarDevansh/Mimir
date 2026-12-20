@@ -29,6 +29,12 @@ pub struct RawVEvent {
     pub status: Option<String>,
     /// `RRULE` property (recurrence, raw).
     pub recurrence_rule: Option<String>,
+    /// `TZID` parameter of `DTSTART`, if present (IANA zone name).
+    pub tzid: Option<String>,
+    /// `RECURRENCE-ID` resolved to UTC (set on an override VEVENT).
+    pub recurrence_id: Option<DateTime<Utc>>,
+    /// `EXDATE` values resolved to UTC.
+    pub exdates: Vec<DateTime<Utc>>,
     /// Resolved display names of every `ATTENDEE`, in document order.
     pub attendees: Vec<String>,
     /// Resolved display name of the `ORGANIZER`, if present.
@@ -59,18 +65,33 @@ pub fn parse_ical_to_vevents(ical: &str) -> Vec<RawVEvent> {
                     .find(|p| p.name.as_ref().eq_ignore_ascii_case(key))
             };
             let prop_str = |key: &str| find_prop_ci(key).map(|p| p.val.as_str().to_string());
-            let tzid_of = |key: &str| {
-                find_prop_ci(key).and_then(|p| {
-                    p.params
-                        .iter()
-                        .find(|q| q.key.as_ref().eq_ignore_ascii_case("TZID"))
-                        .and_then(|q| q.val.as_ref().map(|v| v.as_str().to_string()))
-                })
+            let tzid_of_prop = |p: &icalendar::parser::Property<'_>| {
+                p.params
+                    .iter()
+                    .find(|q| q.key.as_ref().eq_ignore_ascii_case("TZID"))
+                    .and_then(|q| q.val.as_ref().map(|v| v.as_str().to_string()))
             };
+            let tzid_of = |key: &str| find_prop_ci(key).and_then(tzid_of_prop);
+            let tzid = tzid_of("DTSTART");
             let starts_at = find_prop_ci("DTSTART")
-                .and_then(|p| parse_ical_datetime(p.val.as_str(), tzid_of("DTSTART").as_deref()));
+                .and_then(|p| parse_ical_datetime(p.val.as_str(), tzid_of_prop(p).as_deref()));
             let ends_at = find_prop_ci("DTEND")
-                .and_then(|p| parse_ical_datetime(p.val.as_str(), tzid_of("DTEND").as_deref()));
+                .and_then(|p| parse_ical_datetime(p.val.as_str(), tzid_of_prop(p).as_deref()));
+            let recurrence_id = find_prop_ci("RECURRENCE-ID")
+                .and_then(|p| parse_ical_datetime(p.val.as_str(), tzid_of_prop(p).as_deref()));
+            let exdates = event
+                .properties
+                .iter()
+                .filter(|p| p.name.as_ref().eq_ignore_ascii_case("EXDATE"))
+                .flat_map(|p| {
+                    let prop_tzid = tzid_of_prop(p);
+                    p.val
+                        .as_str()
+                        .split(',')
+                        .filter_map(|part| parse_ical_datetime(part.trim(), prop_tzid.as_deref()))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
             let attendees = event
                 .properties
                 .iter()
@@ -87,6 +108,9 @@ pub fn parse_ical_to_vevents(ical: &str) -> Vec<RawVEvent> {
                 description: prop_str("DESCRIPTION"),
                 status: prop_str("STATUS"),
                 recurrence_rule: prop_str("RRULE"),
+                tzid,
+                recurrence_id,
+                exdates,
                 attendees,
                 organizer,
             }
@@ -249,6 +273,54 @@ END:VCALENDAR\r\n";
     fn all_day_date_parses_to_midnight_utc() {
         let dt = parse_ical_datetime("20250115", None).unwrap();
         assert_eq!(dt.to_rfc3339(), "2025-01-15T00:00:00+00:00");
+    }
+
+    #[test]
+    fn parses_tzid_recurrence_id_and_exdates() {
+        let ical = "BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+UID:series-1\r\n\
+SUMMARY:Standup\r\n\
+DTSTART;TZID=Pacific/Auckland:20261221T090000\r\n\
+RRULE:FREQ=WEEKLY;BYDAY=MO\r\n\
+EXDATE;TZID=Pacific/Auckland:20261228T090000,20270104T090000\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:series-1\r\n\
+RECURRENCE-ID;TZID=Pacific/Auckland:20270111T090000\r\n\
+SUMMARY:Standup (moved)\r\n\
+DTSTART;TZID=Pacific/Auckland:20270111T100000\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let events = parse_ical_to_vevents(ical);
+        assert_eq!(events.len(), 2);
+        let master = &events[0];
+        assert_eq!(master.tzid.as_deref(), Some("Pacific/Auckland"));
+        assert_eq!(
+            master.starts_at.unwrap().to_rfc3339(),
+            "2026-12-20T20:00:00+00:00"
+        );
+        assert_eq!(
+            master
+                .exdates
+                .iter()
+                .map(|d| d.to_rfc3339())
+                .collect::<Vec<_>>(),
+            vec![
+                "2026-12-27T20:00:00+00:00".to_string(),
+                "2027-01-03T20:00:00+00:00".to_string()
+            ]
+        );
+        let override_event = &events[1];
+        assert_eq!(
+            override_event.recurrence_id.unwrap().to_rfc3339(),
+            "2027-01-10T20:00:00+00:00"
+        );
+        assert_eq!(override_event.summary.as_deref(), Some("Standup (moved)"));
+        assert_eq!(
+            override_event.starts_at.unwrap().to_rfc3339(),
+            "2027-01-10T21:00:00+00:00"
+        );
     }
 
     #[test]

@@ -49,7 +49,7 @@ export CALDAV_PW='your-app-password'
 mimir calendar sync --url 'https://caldav.example.com/cal/' --username 'you@example.com' --password-env CALDAV_PW --account personal
 ```
 
-For every event in the file Mimir keeps two things: a memory document (what the event is, where, who, when) and a small typed record so the scheduler can notice the event approaching.
+For every event in the file Mimir keeps two things: a memory document (what the event is, where, who, when) and a small typed record so the scheduler can notice the event approaching. Recurring events (`RRULE`) are kept as one series and expanded by the scheduler, so each occurrence triggers in turn; excluded dates (`EXDATE`) and moved or cancelled single occurrences (`RECURRENCE-ID`) are respected, and a meeting set for 09:00 local stays at 09:00 local across daylight-saving changes.
 
 When a flight starts within 24 hours, the example rule `flight.prep` wakes up:
 

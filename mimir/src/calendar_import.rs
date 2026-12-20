@@ -1,18 +1,16 @@
 //! Turns parsed iCalendar payloads into typed calendar-event records.
 
-use mimir_agency::CalendarEvent;
+use mimir_agency::{CalendarEvent, events_from_vevents};
 use mimir_calendar::parse_ical_to_vevents;
 
 /// Parse an `.ics` payload into typed calendar events for `account`.
 ///
-/// Events without a start time are skipped. Cancelled events are kept (marked
-/// by [`CalendarEvent::is_cancelled`]) so ingestion can tombstone a stored
-/// event that was later cancelled.
+/// Events without a start time are skipped. Recurring series are folded into
+/// one record (with EXDATEs and RECURRENCE-ID overrides attached). Cancelled
+/// events are kept (marked by [`CalendarEvent::is_cancelled`]) so ingestion
+/// can tombstone a stored event that was later cancelled.
 pub fn events_from_ical(ical: &str, account: &str) -> Vec<CalendarEvent> {
-    parse_ical_to_vevents(ical)
-        .iter()
-        .filter_map(|vevent| CalendarEvent::from_vevent(vevent, account, None))
-        .collect()
+    events_from_vevents(&parse_ical_to_vevents(ical), account, None)
 }
 
 #[cfg(test)]

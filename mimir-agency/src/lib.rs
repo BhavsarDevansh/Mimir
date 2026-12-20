@@ -47,7 +47,9 @@ pub use actions::{
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use engine::{AgencyEngine, DecisionOutcome};
 pub use error::AgencyError;
-pub use event::{CalendarDeletion, CalendarEvent, EventKind, classify_event};
+pub use event::{
+    CalendarDeletion, CalendarEvent, EventKind, EventOverride, classify_event, events_from_vevents,
+};
 pub use ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger};
 pub use policy::{PolicyDecision, QuietHours};
 pub use rule::{Rule, RuleSet};

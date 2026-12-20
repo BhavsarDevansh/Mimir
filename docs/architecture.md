@@ -77,7 +77,7 @@ A small SQLite database at `<data_dir>/ledger.sqlite` (WAL). It stores only what
 
 | Table | Purpose |
 |---|---|
-| `events` | Typed calendar records (minimal fields a rule keys on), plus `href` (CalDAV resource href, used to match server-reported deletions) and `triggered_at`. Re-upserting an event keeps `triggered_at` unless `starts_at` changed. |
+| `events` | Typed calendar records (minimal fields a rule keys on), plus `href` (CalDAV resource href, used to match server-reported deletions), `timezone`/`exdates_json`/`overrides_json` for recurring series, and `triggered_at`. Re-upserting an event keeps `triggered_at` unless `starts_at` changed; recurring masters are never marked triggered and are expanded per occurrence by the scheduler. |
 | `triggers` | Deduped trigger inbox (`dedupe_key` unique) + processed marker. Payload stored as JSON. |
 | `decisions` | Audit: trigger, rule, version, score, outcome, reason, evidence JSON. |
 | `approvals` | Inbox: title, body, status, deliver action JSON, evidence JSON, timestamps. |
@@ -90,6 +90,8 @@ Timestamps are stored as RFC 3339 text. All queries are parameterised; the schem
 ## Scheduler
 
 Every `daemon.scheduler_interval_secs` (and once at startup), the scheduler asks the ledger for non-cancelled events with `starts_at` in `(now, now + calendar_lookahead_hours]` that have never been triggered. Each becomes an `event.upcoming` trigger; the engine submit dedupes by key, and the event is marked triggered. If submit fails the event stays untriggered and is retried next tick. When a sync moves an event's `starts_at`, `upsert_event` clears `triggered_at` and the start-time component of the dedupe key makes the new time a fresh trigger; an unchanged re-sync keeps the event triggered.
+
+Recurring events are expanded at scheduling time rather than stored per occurrence: the ledger query also returns recurring masters, and `CalendarEvent::occurrences_between` expands the RRULE inside `(now, now + lookahead]` (see below), removes EXDATEs and cancelled overrides, and applies RECURRENCE-ID overrides (including moved times inside the window). Each occurrence becomes an `event.upcoming` trigger whose dedupe key includes its start time, so it fires once per occurrence and a moved occurrence gets a fresh trigger. Expansion is timezone-aware (`TZID` stored with the event) so a 09:00 local meeting stays at 09:00 across DST changes. The supported RRULE subset lives in `mimir-calendar::rrule`: `FREQ=DAILY|WEEKLY|MONTHLY|YEARLY`, `INTERVAL`, `COUNT`, `UNTIL`, `BYDAY` (plain weekday codes), `BYMONTHDAY`, `BYMONTH`, `WKST`, bounded to 256 occurrences per window and 20,000 periods with fast-forwarding for old series. Unsupported parts (e.g. `BYSETPOS`, ordinal `2MO`) fall back to treating the series as its single master occurrence.
 
 The same tick evaluates the active timer rules (`mimir-agency::schedule` + `due_timer_triggers`) with the clock's local offset. Schedules are parsed deterministically in Rust: a wall-clock time on selected weekdays (`08:00`, `weekdays 08:00`, `mon,thu 18:30`) or a UTC-aligned interval (`every 6h`). Wall-clock slots are due only within a 10-minute grace window (`CLOCK_GRACE_SECS`), so a missed time is skipped rather than fired late; interval slots are due for the whole slot. Each due rule yields a `timer` trigger whose dedupe key is `timer:<rule-name>:<slot unix seconds>`, submitted through the engine like any other trigger. Because the scheduler reads the engine's current rule snapshot each tick, `mimir reload` applies schedule edits without a restart.
 
@@ -143,7 +145,7 @@ The CLI `run`/`chat` path uses the full registry and prepends a preference-menta
 
 ## Deliberate simplifications (slice 0)
 
-- Recurring calendar events are stored as one record per VEVENT (the first occurrence); RRULE expansion is a follow-up.
+- Recurrence expansion covers the documented RRULE subset; unsupported parts fall back to the single master occurrence rather than approximating. A recurring series' Hindsight document is retained once for the series; individual occurrences are not separately retained.
 - Hindsight `recall` latency is dominated by its local cross-encoder reranker (measured 14–33 s at `mid` on this machine, roughly proportional to the candidate count); Mimir defaults recall to `low` and bounds every harness run by `agent.max_seconds`, while the preference mental model gives the harness a cheap standing-context path.
-- Calendar ingestion is an `.ics` import plus `mimir calendar sync` (CalDAV sync-collection with a stored cursor; server-reported deletions are not propagated yet, and recurring events are stored as one record).
+- Calendar ingestion is an `.ics` import plus `mimir calendar sync` (CalDAV sync-collection with a stored cursor; server-reported deletions and cancelled VEVENTs tombstone the record and its memory document).
 - Actions are `notify` and `agent_run`; calendar write-back, Home Assistant, and email remain future capabilities.

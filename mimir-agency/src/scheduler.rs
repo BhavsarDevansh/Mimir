@@ -50,11 +50,21 @@ pub async fn due_event_triggers(
 ) -> Result<Vec<Trigger>, AgencyError> {
     let lookahead =
         chrono::Duration::from_std(lookahead).unwrap_or_else(|_| chrono::Duration::hours(24));
-    let events = ledger.due_event_triggers(now, now + lookahead).await?;
-    Ok(events
-        .iter()
-        .map(|event| upcoming_event_trigger(event, now))
-        .collect())
+    let until = now + lookahead;
+    let events = ledger.due_event_triggers(now, until).await?;
+    let mut triggers = Vec::new();
+    for event in &events {
+        if event.is_recurring() {
+            // Recurring series expand into one trigger per occurrence inside
+            // the look-ahead window; each occurrence dedupes on its own start.
+            for occurrence in event.occurrences_between(now, until) {
+                triggers.push(upcoming_event_trigger(&occurrence, now));
+            }
+        } else {
+            triggers.push(upcoming_event_trigger(event, now));
+        }
+    }
+    Ok(triggers)
 }
 
 /// Timer triggers that are due at `now` for the enabled timer rules.
@@ -122,6 +132,9 @@ mod tests {
             description: None,
             status: None,
             recurrence_rule: None,
+            tzid: None,
+            recurrence_id: None,
+            exdates: vec![],
             attendees: vec![],
             organizer: None,
         };
@@ -263,6 +276,48 @@ body = "{{time}}"
             }
             other => panic!("expected timer payload, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn recurring_event_expands_into_occurrence_triggers() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-19T12:00:00Z");
+        let mut master = event("2026-12-21T09:00:00Z");
+        master.recurrence_rule = Some("FREQ=DAILY".into());
+        master.exdates = vec![at("2026-12-22T09:00:00Z")];
+        ledger.upsert_event(&master, now).await.unwrap();
+
+        let lookahead = Duration::from_secs(3 * 24 * 3600);
+        let triggers = due_event_triggers(&ledger, now, lookahead).await.unwrap();
+        // Daily from 21 Dec 09:00; the 22nd is excluded; window ends 22 Dec
+        // 12:00, so only the 21st is inside. Widen the window for two more.
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(
+            triggers[0].dedupe_key,
+            format!(
+                "event.upcoming:calendar:default:uid-1:{}",
+                at("2026-12-21T09:00:00Z").timestamp()
+            )
+        );
+
+        let wide = Duration::from_secs(5 * 24 * 3600);
+        let triggers = due_event_triggers(&ledger, now, wide).await.unwrap();
+        let starts: Vec<String> = triggers
+            .iter()
+            .map(|trigger| match &trigger.payload {
+                TriggerPayload::EventUpcoming(p) => p.starts_at.to_rfc3339(),
+                other => panic!("expected event_upcoming, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            vec![
+                "2026-12-21T09:00:00+00:00".to_string(),
+                "2026-12-23T09:00:00+00:00".to_string(),
+                "2026-12-24T09:00:00+00:00".to_string(),
+            ]
+        );
+        assert_ne!(triggers[0].dedupe_key, triggers[1].dedupe_key);
     }
 
     #[tokio::test]

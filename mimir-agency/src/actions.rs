@@ -55,6 +55,14 @@ pub enum DeliverAction {
         /// JSON service data (templates already rendered).
         data: serde_json::Value,
     },
+    /// Forget (delete) a Hindsight memory document. Only executed when the
+    /// user approves the curation proposal in the inbox.
+    MemoryForget {
+        /// The document id to delete.
+        document_id: String,
+        /// Why the memory should be forgotten (shown in the inbox).
+        reason: String,
+    },
 }
 
 impl DeliverAction {
@@ -65,6 +73,7 @@ impl DeliverAction {
             Self::EmailDraft { .. } => "email_draft",
             Self::CalendarEvent { .. } => "calendar_event",
             Self::HomeAssistant { .. } => "home_assistant",
+            Self::MemoryForget { .. } => "memory_forget",
         }
     }
 
@@ -78,8 +87,17 @@ impl DeliverAction {
     pub fn is_consequential(&self) -> bool {
         match self {
             Self::Notify { .. } | Self::EmailDraft { .. } => false,
-            Self::CalendarEvent { .. } | Self::HomeAssistant { .. } => true,
+            Self::CalendarEvent { .. } | Self::HomeAssistant { .. } | Self::MemoryForget { .. } => {
+                true
+            }
         }
+    }
+
+    /// Whether the approval feedback loop should retain a feedback document
+    /// for this action. Memory curation is bookkeeping, not a suggestion the
+    /// preference model should learn from, so it is skipped.
+    pub fn retains_feedback_document(&self) -> bool {
+        !matches!(self, Self::MemoryForget { .. })
     }
 }
 

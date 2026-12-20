@@ -33,7 +33,8 @@ use crate::cli::{
 use crate::client::DaemonClient;
 use crate::harness_runner::HarnessRunner;
 use crate::tools::{
-    CalendarSearchTool, CreateReminderTool, TOOL_CALENDAR_SEARCH, TOOL_CREATE_REMINDER,
+    CalendarSearchTool, CreateReminderTool, ProposeForgetTool, TOOL_CALENDAR_SEARCH,
+    TOOL_CREATE_REMINDER,
 };
 
 /// The Hindsight webhook events Mimir subscribes to when registering.
@@ -139,15 +140,17 @@ async fn build_harness(
     progress: bool,
 ) -> Result<Harness> {
     let llm = Arc::new(LlmClient::new(&config.llm).context("building the LLM client")?);
-    // The free-form harness uses the fast default tool set (memory_reflect and
-    // memory_forget are opt-in, since reflect can take minutes and forget is
-    // destructive) plus the ledger-backed calendar search.
+    // The free-form harness uses the fast default tool set (memory_reflect is
+    // opt-in because it can take minutes; memory_forget is safe to include
+    // because it only queues a forget proposal for approval) plus the
+    // ledger-backed calendar search, reminder, and forget-proposal tools.
     let mut full = default_registry(memory);
     let ledger = Ledger::open(&config.ledger_path())
         .await
         .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
     full.register(Arc::new(CalendarSearchTool::new(ledger.clone())));
-    full.register(Arc::new(CreateReminderTool::new(ledger)));
+    full.register(Arc::new(CreateReminderTool::new(ledger.clone())));
+    full.register(Arc::new(ProposeForgetTool::new(ledger)));
     let mut names = default_tool_names();
     names.push(TOOL_CALENDAR_SEARCH.to_string());
     names.push(TOOL_CREATE_REMINDER.to_string());

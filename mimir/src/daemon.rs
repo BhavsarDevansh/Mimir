@@ -63,8 +63,11 @@ pub async fn run_daemon(config: Config) -> anyhow::Result<()> {
         mimir_core::config::NotificationMode::System => Arc::new(SystemNotifier),
         mimir_core::config::NotificationMode::Log => Arc::new(mimir_agency::LogNotifier),
     };
-    let deliverer: Arc<dyn Deliverer> =
-        Arc::new(SystemDeliverer::new(notifier, Arc::new(config.clone())));
+    let deliverer: Arc<dyn Deliverer> = Arc::new(SystemDeliverer::new(
+        notifier,
+        Arc::new(config.clone()),
+        memory.clone(),
+    ));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let engine = Arc::new(
         AgencyEngine::new(

@@ -1515,3 +1515,113 @@ data = { message = "{{draft_body}}" }
     let stop = run_mimir(&config, &["stop"]).await;
     assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_forget_proposal_is_inboxed_and_approval_deletes_the_document() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server = MockServer::start().await;
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_for_mock = llm_calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(move |_req: &wiremock::Request| {
+            if llm_calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "memory_forget",
+                                    "arguments": "{\"document_id\":\"mimir:test:old-fact\",\"reason\":\"The user said it is outdated\"}"
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "I proposed forgetting that memory — approve it in your inbox."
+                        }
+                    }]
+                }))
+            }
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(
+            "/v1/default/banks/devansh/documents/mimir:test:old-fact",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"deleted": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+
+    // The agent does not delete directly: it queues an approval in the ledger.
+    let out = run_mimir(&config, &["run", "Forget my old address"]).await;
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("proposed forgetting"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .all(|req| req.method != "DELETE"),
+        "nothing is deleted before approval"
+    );
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+    let out = run_mimir(&config, &["inbox", "--json"]).await;
+    let inbox = json_output(&out).await;
+    let approval = inbox
+        .as_array()
+        .and_then(|items| items.first())
+        .expect("forget proposal should be in the inbox");
+    assert_eq!(approval["title"], "Forget memory: mimir:test:old-fact");
+    assert_eq!(approval["rule_name"], "memory.curation");
+    assert_eq!(approval["deliver"]["type"], "memory_forget");
+    assert!(
+        approval["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("outdated")
+    );
+    let id = approval["id"].as_str().unwrap().to_string();
+
+    // Approving runs the forget through the deliverer and deletes the document.
+    let out = run_mimir(&config, &["approve", &id, "--json"]).await;
+    assert!(out.status.success(), "approve failed: {}", stderr(&out));
+    let executed = json_output(&out).await;
+    assert_eq!(executed["status"], "executed");
+    let deletes = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|req| req.method == "DELETE")
+        .count();
+    assert_eq!(deletes, 1, "approval should delete the document once");
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}

@@ -8,7 +8,7 @@ Named after the Norse god Mimir, the keeper of wisdom whose severed head preserv
 
 Mimir is being rebuilt around a simple division of labour:
 
-- **Hindsight is memory.** One personal memory bank holds everything Mimir and the other local agents know about the user: facts, observations, mental models, and documents. Mimir reads it, writes to it, updates and forgets documents as it runs, and never re-implements a knowledge store.
+- **Hindsight is memory.** One personal memory bank holds everything Mimir and the other local agents know about the user: facts, observations, mental models, and documents. Mimir reads it, writes and updates facts as it runs, proposes forgetting stale documents for your approval in the inbox, and never re-implements a knowledge store.
 - **Mimir is agency.** It ingests structured signals (calendar today, scheduled timer rules, its own internal reminders), subscribes to memory changes, decides whether something deserves attention with deterministic rules and scoring, and acts: a desktop notification, an email draft, a Home Assistant call, a calendar event, a queued suggestion for approval, or a bounded agent run that gathers evidence and writes a brief.
 
 The loop:
@@ -40,7 +40,6 @@ The reactive side — `mimir run "…"` and `mimir chat` — runs the same bound
 
 The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The full direction lives in `docs/roadmap.md`; current next steps:
 
-- **Memory curation** — structured remember/update/forget proposals from runs with provenance, plus superseding and forgetting policies alongside Hindsight's own extraction and consolidation.
 - **Email sense** — IMAP ingestion, an `email_received` trigger, and a typed `email_search` tool for deep dives (e.g. checking whether a visa was obtained).
 - **Structured LLM proposals** — validated typed proposals (e.g. reminders) routed through policy.
 
@@ -49,7 +48,7 @@ The goal is a local daemon and CLI that remembers and acts — Hindsight owns me
 | Crate | Role |
 |---|---|
 | `mimir` | The binary: CLI and daemon (HTTP API on loopback, webhook receiver, scheduler, worker). |
-| `mimir-core` | Config, OpenAI-compatible LLM client, bounded agent harness, tool registry (`memory_recall`, `memory_reflect`, `memory_remember`, `memory_forget`, `get_current_time`, `get_weather`); the binary adds ledger-backed `calendar_search` and `create_reminder`. |
+| `mimir-core` | Config, OpenAI-compatible LLM client, bounded agent harness, tool registry (`memory_recall`, `memory_reflect`, `memory_remember`, `get_current_time`, `get_weather`); the binary adds ledger-backed `calendar_search`, `create_reminder`, and the `memory_forget` proposal tool. |
 | `mimir-memory` | The `Memory` trait, the Hindsight REST adapter, an in-memory fake, and the document-id / tag conventions. |
 | `mimir-agency` | Triggers, TOML rules, scoring, policy, the SQLite operational ledger, the action/agent/notifier boundaries, the engine, scheduler and webhook verification. |
 | `mimir-calendar` | iCalendar `VEVENT` parsing and a small CalDAV transport client. |

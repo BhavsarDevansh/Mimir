@@ -836,10 +836,7 @@ impl AgencyEngine {
                 "approval `{approval_id}` changed state while being retried"
             )));
         }
-        let doc = approval_feedback_doc(&approval, true, now);
-        if let Err(e) = self.memory.retain(doc).await {
-            warn!(error = %e, "failed to retain approval feedback");
-        }
+        self.retain_approval_feedback(&approval, true, now).await;
         approval.status = ApprovalStatus::Executed;
         approval.decided_at = Some(now);
         Ok(approval)
@@ -892,10 +889,7 @@ impl AgencyEngine {
                                 None => false,
                             };
                             if transitioned {
-                                let doc = approval_feedback_doc(&approval, true, now);
-                                if let Err(e) = self.memory.retain(doc).await {
-                                    warn!(error = %e, "failed to retain approval feedback");
-                                }
+                                self.retain_approval_feedback(&approval, true, now).await;
                                 approval.status = ApprovalStatus::Executed;
                                 approval.decided_at = Some(now);
                                 approval_completed = true;
@@ -1017,13 +1011,28 @@ impl AgencyEngine {
                 "approval `{approval_id}` was decided while being approved"
             )));
         }
-        let doc = approval_feedback_doc(&approval, true, now);
-        if let Err(e) = self.memory.retain(doc).await {
-            warn!(error = %e, "failed to retain approval feedback");
-        }
+        self.retain_approval_feedback(&approval, true, now).await;
         approval.status = ApprovalStatus::Executed;
         approval.decided_at = Some(now);
         Ok(approval)
+    }
+
+    /// Retain an approval decision as a preference-feedback document, except
+    /// for memory-curation actions (bookkeeping, not a suggestion to learn
+    /// from).
+    async fn retain_approval_feedback(
+        &self,
+        approval: &Approval,
+        accepted: bool,
+        now: DateTime<Utc>,
+    ) {
+        if !approval.deliver.retains_feedback_document() {
+            return;
+        }
+        let doc = approval_feedback_doc(approval, accepted, now);
+        if let Err(e) = self.memory.retain(doc).await {
+            warn!(error = %e, accepted, "failed to retain approval feedback");
+        }
     }
 
     /// Reject a pending suggestion and retain the rejection as feedback.
@@ -1053,10 +1062,7 @@ impl AgencyEngine {
                 "approval `{approval_id}` was decided while being rejected"
             )));
         }
-        let doc = approval_feedback_doc(&approval, false, now);
-        if let Err(e) = self.memory.retain(doc).await {
-            warn!(error = %e, "failed to retain rejection feedback");
-        }
+        self.retain_approval_feedback(&approval, false, now).await;
         approval.status = ApprovalStatus::Rejected;
         approval.decided_at = Some(now);
         Ok(approval)
@@ -2219,6 +2225,64 @@ body = "{{time}}"
         record_rejected_approvals(&fx.engine, "flight.prep", 2).await;
         let records = fx.engine.process_trigger(&trigger).await.unwrap();
         assert_eq!(records[0].outcome, "suggested");
+    }
+
+    #[tokio::test]
+    async fn memory_forget_approval_runs_the_delivery_without_retaining_feedback() {
+        let memory = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let deliverer = Arc::new(RecordingDeliverer::new());
+        let engine = AgencyEngine::new(
+            memory.clone(),
+            ledger.clone(),
+            RuleSet::default(),
+            Arc::new(FakeAgent::new("unused")),
+            deliverer.clone(),
+            Arc::new(FixedClock::utc(now())),
+        );
+        let make_approval = |id: &str| Approval {
+            id: id.into(),
+            decision_id: "memory-curation".into(),
+            rule_name: "memory.curation".into(),
+            trigger_id: "tool:memory_forget".into(),
+            title: "Forget memory: mimir:harness:old".into(),
+            body: "Obsolete".into(),
+            status: ApprovalStatus::Pending,
+            deliver: DeliverAction::MemoryForget {
+                document_id: "mimir:harness:old".into(),
+                reason: "Obsolete".into(),
+            },
+            evidence: vec![],
+            created_at: now(),
+            decided_at: None,
+        };
+        ledger
+            .create_approval(&make_approval("forget-approve"))
+            .await
+            .unwrap();
+        let executed = engine.approve("forget-approve").await.unwrap();
+        assert_eq!(executed.status, ApprovalStatus::Executed);
+        assert_eq!(deliverer.actions().len(), 1);
+        assert!(matches!(
+            deliverer.actions()[0],
+            DeliverAction::MemoryForget { .. }
+        ));
+        assert!(
+            memory.document_ids().is_empty(),
+            "forget approvals must not retain preference feedback"
+        );
+
+        ledger
+            .create_approval(&make_approval("forget-reject"))
+            .await
+            .unwrap();
+        let rejected = engine.reject("forget-reject").await.unwrap();
+        assert_eq!(rejected.status, ApprovalStatus::Rejected);
+        assert_eq!(deliverer.actions().len(), 1, "rejection delivers nothing");
+        assert!(
+            memory.document_ids().is_empty(),
+            "forget rejections must not retain preference feedback"
+        );
     }
 
     #[tokio::test]

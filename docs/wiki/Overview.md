@@ -143,7 +143,7 @@ Every time you approve or reject a suggestion, Mimir remembers it — as plain f
 
 ## Memory hygiene
 
-Because one bank is shared, Mimir is strict about what it writes: prose that reads like a sentence about you or your world goes into the fact content; ids, rule names and event types go into metadata. If you write memory yourself with `mimir memory remember`, write it the same way. Mimir treats memory as read-write: it remembers things, replaces documents with the same id when facts change (re-importing a calendar event, or `memory_remember` with an existing document id), and forgets documents it no longer needs or the user asks it to drop (`mimir memory forget <document-id>`).
+Because one bank is shared, Mimir is strict about what it writes: prose that reads like a sentence about you or your world goes into the fact content; ids, rule names and event types go into metadata. If you write memory yourself with `mimir memory remember`, write it the same way. Mimir treats memory as read-write with one simple rule: remembers and updates are automatic, forgets are inboxed. When the agent learns something it writes it straight away, and it updates a fact by replacing the same document id (re-importing a calendar event, or `memory_remember` with an existing document id). When it believes a memory is wrong or obsolete, it does not delete anything — the proposal appears in your inbox titled "Forget memory: <document id>" with its reason. Approve it to delete the document and everything derived from it; reject it to leave memory untouched. You can always delete something yourself with `mimir memory forget <document-id>`.
 
 ## Privacy and safety
 

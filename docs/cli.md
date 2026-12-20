@@ -25,8 +25,8 @@ Both work without the daemon; they need only the config and Hindsight.
 
 | Command | Description |
 |---|---|
-| `mimir inbox [--all] [--limit N] [--json]` | Pending suggestions (or history with `--all`); each shows its delivery target (`deliver=notify`, `email_draft`, `home_assistant`, or `calendar_event`). |
-| `mimir approve APPROVAL_ID [--json]` | Execute the suggestion's delivery (notification, email draft, Home Assistant call, or calendar event), mark it executed, retain acceptance feedback. If the transport fails, exits non-zero, marks the approval failed, and leaves a pending outbox entry scheduled for retry. |
+| `mimir inbox [--all] [--limit N] [--json]` | Pending suggestions (or history with `--all`); each shows its delivery target (`deliver=notify`, `email_draft`, `home_assistant`, `calendar_event`, or `memory_forget`). |
+| `mimir approve APPROVAL_ID [--json]` | Execute the suggestion's delivery (notification, email draft, Home Assistant call, calendar event, or approved memory forget), mark it executed, retain acceptance feedback (skipped for memory forgets). If the transport fails, exits non-zero, marks the approval failed, and leaves a pending outbox entry scheduled for retry. |
 | `mimir reject APPROVAL_ID [--json]` | Mark it rejected and retain rejection feedback. |
 | `mimir retry APPROVAL_ID [--json]` | Retry a failed approval's delivery immediately (bypassing the outbox backoff); on success the approval becomes executed and acceptance feedback is retained. 404 unknown, 409 not failed. |
 | `mimir outbox [--all] [--limit N] [--json]` | List pending-retry and failed deliveries (with `--all`, delivered ones too): status, attempts, next attempt time, rule, last error, and linked approval id. |
@@ -47,7 +47,7 @@ Both work without the daemon; they need only the config and Hindsight.
 | `mimir memory recall <query> [--tags a,b] [--max-tokens N] [--json]` | Recall evidence from Hindsight. |
 | `mimir memory reflect <query> [--tags a,b] [--json]` | Ask Hindsight to synthesize an answer. |
 | `mimir memory remember <content> [--tags a,b] [--document-id id] [--context text] [--wait] [--json]` | Retain a document (default id `mimir:harness:<uuid>`, tag `src:mimir`). Reusing a `--document-id` replaces it; `--wait` waits for extraction. |
-| `mimir memory forget <document-id> [--json]` | Delete a document and everything derived from it (idempotent). |
+| `mimir memory forget <document-id> [--json]` | Delete a document and everything derived from it immediately (idempotent) — the direct user path. Forgets proposed by the agent wait in the inbox as `deliver=memory_forget` approvals instead. |
 
 ## Reminders
 

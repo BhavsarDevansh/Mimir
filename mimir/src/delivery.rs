@@ -1,5 +1,6 @@
 //! Concrete delivery transports behind [`Deliverer`]: desktop notifications,
-//! email draft files, Home Assistant service calls, and CalDAV write-back.
+//! email draft files, Home Assistant service calls, CalDAV write-back, and
+//! approved memory forgets.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,17 +11,23 @@ use chrono::{DateTime, Utc};
 use mimir_agency::{AgencyError, DeliverAction, Deliverer, Notifier};
 use mimir_calendar::{CalDavAuth, CalDavClient, format_vevent};
 use mimir_core::config::{CalendarActionConfig, Config};
+use mimir_memory::Memory;
 
 /// Dispatches each [`DeliverAction`] to its configured transport.
 pub struct SystemDeliverer {
     notifier: Arc<dyn Notifier>,
     config: Arc<Config>,
+    memory: Arc<dyn Memory>,
 }
 
 impl SystemDeliverer {
-    /// Build a deliverer from the notifier and configuration.
-    pub fn new(notifier: Arc<dyn Notifier>, config: Arc<Config>) -> Self {
-        Self { notifier, config }
+    /// Build a deliverer from the notifier, configuration, and memory backend.
+    pub fn new(notifier: Arc<dyn Notifier>, config: Arc<Config>, memory: Arc<dyn Memory>) -> Self {
+        Self {
+            notifier,
+            config,
+            memory,
+        }
     }
 
     fn drafts_dir(&self) -> PathBuf {
@@ -168,6 +175,11 @@ impl Deliverer for SystemDeliverer {
                 self.deliver_calendar_event(title, *starts_at, *ends_at, description)
                     .await
             }
+            DeliverAction::MemoryForget { document_id, .. } => {
+                self.memory.delete_document(document_id).await.map_err(|e| {
+                    AgencyError::Delivery(format!("forgetting document {document_id}: {e}"))
+                })
+            }
         }
     }
 }
@@ -268,12 +280,44 @@ fn calendar_auth(cfg: &CalendarActionConfig) -> Result<CalDavAuth, AgencyError> 
 mod tests {
     use super::*;
     use mimir_agency::RecordingNotifier;
+    use mimir_memory::{FakeMemory, RetainDoc};
     use serde_json::json;
     use wiremock::matchers::{body_json, body_string_contains, header, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn deliverer_with(config: Config) -> SystemDeliverer {
-        SystemDeliverer::new(Arc::new(RecordingNotifier::new()), Arc::new(config))
+        deliverer_with_memory(config, Arc::new(FakeMemory::new()))
+    }
+
+    fn deliverer_with_memory(config: Config, memory: Arc<dyn Memory>) -> SystemDeliverer {
+        SystemDeliverer::new(Arc::new(RecordingNotifier::new()), Arc::new(config), memory)
+    }
+
+    #[tokio::test]
+    async fn memory_forget_deletes_the_document() {
+        let memory = Arc::new(FakeMemory::new());
+        memory
+            .retain(RetainDoc::new("mimir:harness:old-fact").text("Outdated fact"))
+            .await
+            .unwrap();
+        let deliverer = deliverer_with_memory(Config::default(), memory.clone());
+        assert_eq!(memory.document_count(), 1);
+        deliverer
+            .deliver(&DeliverAction::MemoryForget {
+                document_id: "mimir:harness:old-fact".into(),
+                reason: "No longer true".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(memory.document_count(), 0);
+        // Deletion is idempotent: retrying after a missing document succeeds.
+        deliverer
+            .deliver(&DeliverAction::MemoryForget {
+                document_id: "mimir:harness:old-fact".into(),
+                reason: "No longer true".into(),
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

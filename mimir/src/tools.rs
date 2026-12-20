@@ -3,14 +3,124 @@
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use mimir_agency::reminder::MAX_REMINDER_HORIZON_DAYS;
-use mimir_agency::{AgencyError, Ledger, Reminder, parse_duration};
+use mimir_agency::{
+    AgencyError, Approval, ApprovalStatus, DeliverAction, Ledger, Reminder, parse_duration,
+};
+use mimir_core::tools::builtins::TOOL_MEMORY_FORGET;
 use mimir_core::tools::{Tool, ToolError};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 /// Tool name: search Mimir's calendar ledger.
 pub const TOOL_CALENDAR_SEARCH: &str = "calendar_search";
 /// Tool name: schedule an internal Mimir reminder.
 pub const TOOL_CREATE_REMINDER: &str = "create_reminder";
+
+/// Maximum length of a forget-proposal document id or reason.
+const MAX_FORGET_ID_CHARS: usize = 200;
+const MAX_FORGET_REASON_CHARS: usize = 500;
+/// Document-id prefixes the agent may not propose forgetting; Mimir manages
+/// their lifecycle (calendar sync, feedback records).
+const PROTECTED_FORGET_PREFIXES: [&str; 2] = ["mimir:feedback:", "mimir:calendar:"];
+
+fn required_text<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ToolError::InvalidArgs(format!("missing required string `{key}`")))
+}
+
+/// Proposes forgetting a memory document: the request is queued in the user's
+/// inbox as an approval, and nothing is deleted until the user approves it.
+pub struct ProposeForgetTool {
+    ledger: Ledger,
+}
+
+impl ProposeForgetTool {
+    /// Build the tool over the ledger.
+    pub fn new(ledger: Ledger) -> Self {
+        Self { ledger }
+    }
+}
+
+#[async_trait]
+impl Tool for ProposeForgetTool {
+    fn name(&self) -> &str {
+        TOOL_MEMORY_FORGET
+    }
+
+    fn description(&self) -> &str {
+        "Propose forgetting a memory document by its document id. The proposal waits in the user's inbox for approval; nothing is deleted until the user approves it. Use when the user asks to forget something or a stored fact is clearly wrong or obsolete."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "document_id": { "type": "string", "description": "The document id to forget, e.g. mimir:harness:abc or mimir:chat:session-1." },
+                "reason": { "type": "string", "description": "Why this memory should be forgotten (shown to the user in the inbox)." }
+            },
+            "required": ["document_id", "reason"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let document_id = required_text(&args, "document_id")?;
+        if document_id.chars().count() > MAX_FORGET_ID_CHARS
+            || document_id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(ToolError::InvalidArgs(format!(
+                "`document_id` must be one id without whitespace (max {MAX_FORGET_ID_CHARS} characters)"
+            )));
+        }
+        if PROTECTED_FORGET_PREFIXES
+            .iter()
+            .any(|prefix| document_id.starts_with(prefix))
+        {
+            return Err(ToolError::InvalidArgs(format!(
+                "document `{document_id}` is managed by Mimir and cannot be forgotten by the agent"
+            )));
+        }
+        let reason = required_text(&args, "reason")?;
+        if reason.chars().count() > MAX_FORGET_REASON_CHARS || reason.chars().any(char::is_control)
+        {
+            return Err(ToolError::InvalidArgs(format!(
+                "`reason` must be a single-text reason up to {MAX_FORGET_REASON_CHARS} characters"
+            )));
+        }
+        let now = Utc::now();
+        let approval = Approval {
+            id: Uuid::new_v4().to_string(),
+            decision_id: "memory-curation".into(),
+            rule_name: "memory.curation".into(),
+            trigger_id: "tool:memory_forget".into(),
+            title: format!("Forget memory: {document_id}"),
+            body: format!(
+                "{reason}\n\nApproving deletes the Hindsight document {document_id} and everything derived from it."
+            ),
+            status: ApprovalStatus::Pending,
+            deliver: DeliverAction::MemoryForget {
+                document_id: document_id.to_string(),
+                reason: reason.to_string(),
+            },
+            evidence: Vec::new(),
+            created_at: now,
+            decided_at: None,
+        };
+        self.ledger
+            .create_approval(&approval)
+            .await
+            .map_err(|e| ToolError::Failed(e.to_string()))?;
+        Ok(format!(
+            "Forget proposal queued for approval (id: {}). Nothing has been deleted yet; the user can approve or reject it in `mimir inbox`.",
+            approval.id
+        ))
+    }
+}
 
 /// Schedules an internal reminder in Mimir's ledger. The daemon's scheduler
 /// emits a `reminder.due` trigger when it comes due.
@@ -52,12 +162,7 @@ impl Tool for CreateReminderTool {
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let now = Utc::now();
-        let title = args
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| ToolError::InvalidArgs("missing required string `title`".into()))?;
+        let title = required_text(&args, "title")?;
         let due_raw = args
             .get("due_at")
             .and_then(Value::as_str)
@@ -275,6 +380,62 @@ mod tests {
             event_kind: EventKind::Appointment,
             document_id: format!("mimir:calendar:default:{uid}"),
         }
+    }
+
+    #[tokio::test]
+    async fn propose_forget_queues_an_approval_instead_of_deleting() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let tool = ProposeForgetTool::new(ledger.clone());
+        let out = tool
+            .call(json!({
+                "document_id": "mimir:harness:old-fact",
+                "reason": "The user said this is no longer true"
+            }))
+            .await
+            .unwrap();
+        assert!(out.contains("queued for approval"), "{out}");
+        let pending = ledger.pending_approvals().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        let approval = &pending[0];
+        assert_eq!(approval.rule_name, "memory.curation");
+        assert_eq!(approval.title, "Forget memory: mimir:harness:old-fact");
+        assert!(
+            approval.body.contains("no longer true"),
+            "{}",
+            approval.body
+        );
+        assert_eq!(
+            approval.deliver,
+            DeliverAction::MemoryForget {
+                document_id: "mimir:harness:old-fact".into(),
+                reason: "The user said this is no longer true".into(),
+            }
+        );
+        assert!(approval.deliver.is_consequential());
+        assert!(!approval.deliver.retains_feedback_document());
+        assert!(approval.deliver.kind() == "memory_forget");
+    }
+
+    #[tokio::test]
+    async fn propose_forget_validates_inputs_and_protects_managed_documents() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let tool = ProposeForgetTool::new(ledger.clone());
+        for bad in [
+            json!({"reason": "x"}),
+            json!({"document_id": "mimir:harness:a", "reason": "  "}),
+            json!({"document_id": "mimir:harness:a b", "reason": "why"}),
+            json!({"document_id": "mimir:feedback:approval-1", "reason": "why"}),
+            json!({"document_id": "mimir:calendar:default:uid-1", "reason": "why"}),
+            json!({"document_id": "mimir:harness:a", "reason": "line\nbreak"}),
+            json!({"document_id": "mimir:harness:a", "reason": "r".repeat(501)}),
+        ] {
+            let err = tool.call(bad.clone()).await.unwrap_err();
+            assert!(
+                matches!(err, ToolError::InvalidArgs(_)),
+                "{bad} should be invalid args, got {err:?}"
+            );
+        }
+        assert!(ledger.pending_approvals().await.unwrap().is_empty());
     }
 
     #[tokio::test]

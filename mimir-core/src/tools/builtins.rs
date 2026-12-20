@@ -1,5 +1,6 @@
-//! The builtin tools: time, weather, and the memory tools (recall, reflect,
-//! remember, forget).
+//! The builtin tools: time, weather, and the in-crate memory tools (recall,
+//! reflect, remember). `memory_forget` is registered by the binary because a
+//! forget proposal is queued in the ledger for the user's approval.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +18,8 @@ pub const TOOL_MEMORY_RECALL: &str = "memory_recall";
 pub const TOOL_MEMORY_REFLECT: &str = "memory_reflect";
 /// Tool name: retain a fact/document into memory.
 pub const TOOL_MEMORY_REMEMBER: &str = "memory_remember";
-/// Forget a memory document by id (opt-in tool).
+/// Tool name: propose forgetting a memory document (implemented by the binary
+/// as a ledger-backed approval proposal).
 pub const TOOL_MEMORY_FORGET: &str = "memory_forget";
 /// Tool name: current UTC time.
 pub const TOOL_GET_CURRENT_TIME: &str = "get_current_time";
@@ -393,56 +395,7 @@ pub fn default_registry(memory: Arc<dyn Memory>) -> ToolRegistry {
     registry.register(Arc::new(MemoryRecallTool::new(Arc::clone(&memory))));
     registry.register(Arc::new(MemoryReflectTool::new(Arc::clone(&memory))));
     registry.register(Arc::new(MemoryRememberTool::new(Arc::clone(&memory))));
-    registry.register(Arc::new(MemoryForgetTool::new(memory)));
     registry
-}
-
-/// Forget (delete) a memory document by id.
-pub struct MemoryForgetTool {
-    memory: Arc<dyn Memory>,
-}
-
-impl MemoryForgetTool {
-    /// Build the tool over the memory backend.
-    pub fn new(memory: Arc<dyn Memory>) -> Self {
-        Self { memory }
-    }
-}
-
-#[async_trait]
-impl Tool for MemoryForgetTool {
-    fn name(&self) -> &str {
-        TOOL_MEMORY_FORGET
-    }
-
-    fn description(&self) -> &str {
-        "Forget a memory document by its document id (deletes the document and everything derived from it). Use when the user asks to forget something or when a fact is superseded by a replacement document."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "document_id": { "type": "string", "description": "The document id to forget, e.g. mimir:calendar:default:uid-1." }
-            },
-            "required": ["document_id"],
-            "additionalProperties": false
-        })
-    }
-
-    async fn call(&self, args: Value) -> Result<String, ToolError> {
-        let document_id = required_str(&args, "document_id")?;
-        if document_id.starts_with("mimir:feedback:") {
-            return Err(ToolError::Failed(
-                "refusing to forget feedback documents".into(),
-            ));
-        }
-        self.memory
-            .delete_document(&document_id)
-            .await
-            .map_err(|e| ToolError::Failed(e.to_string()))?;
-        Ok(format!("Forgot document {document_id}."))
-    }
 }
 
 #[cfg(test)]
@@ -540,27 +493,6 @@ mod tests {
             .await
             .unwrap();
         assert!(mem.document("mimir:harness:fact-1").is_some());
-    }
-
-    #[tokio::test]
-    async fn forget_tool_deletes_documents_but_refuses_feedback() {
-        let mem = Arc::new(FakeMemory::new());
-        mem.retain(RetainDoc::new("mimir:test:1").text("a fact"))
-            .await
-            .unwrap();
-        let tool = MemoryForgetTool::new(mem.clone());
-        let out = tool
-            .call(json!({"document_id": "mimir:test:1"}))
-            .await
-            .unwrap();
-        assert!(out.contains("Forgot document mimir:test:1"));
-        assert_eq!(mem.document_count(), 0);
-
-        let refused = tool
-            .call(json!({"document_id": "mimir:feedback:approval-1"}))
-            .await
-            .unwrap_err();
-        assert!(refused.to_string().contains("refusing"), "{refused}");
     }
 
     #[test]

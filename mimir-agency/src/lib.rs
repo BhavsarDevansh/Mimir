@@ -32,6 +32,7 @@ pub mod engine;
 pub mod error;
 pub mod event;
 pub mod feedback;
+pub mod learning;
 pub mod ledger;
 pub mod policy;
 pub mod reminder;
@@ -53,6 +54,7 @@ pub use error::AgencyError;
 pub use event::{
     CalendarDeletion, CalendarEvent, EventKind, EventOverride, classify_event, events_from_vevents,
 };
+pub use learning::{Adjustment, RuleSignals};
 pub use ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger, Pruned, RetentionPolicy};
 pub use policy::{PolicyDecision, QuietHours};
 pub use reminder::{Reminder, ReminderStatus};

@@ -6,6 +6,7 @@
 //! decisions (audit with evidence ids), approvals (the user's inbox), rule
 //! state (cooldowns), webhook dedupe, and cursors.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -916,6 +917,79 @@ impl Ledger {
             }
             None => Ok(0),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Learning signals (per-rule outcome history)
+    // -----------------------------------------------------------------------
+
+    /// Recent user decisions (executed or rejected) for one rule, most recent
+    /// first. Failed approvals are not user decisions and are excluded.
+    pub async fn recent_approval_outcomes(
+        &self,
+        rule_name: &str,
+        limit: u32,
+    ) -> Result<Vec<ApprovalStatus>, AgencyError> {
+        let limit = i64::from(limit.clamp(1, 100));
+        let rows = sqlx::query(
+            "SELECT status FROM approvals
+             WHERE rule_name = ? AND status IN ('executed', 'rejected') AND decided_at IS NOT NULL
+             ORDER BY decided_at DESC LIMIT ?",
+        )
+        .bind(rule_name)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut outcomes = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let raw: String = row.try_get("status")?;
+            if let Some(status) = ApprovalStatus::parse(&raw) {
+                outcomes.push(status);
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// Decision counts by outcome for one rule.
+    pub async fn decision_outcome_counts(
+        &self,
+        rule_name: &str,
+    ) -> Result<BTreeMap<String, u32>, AgencyError> {
+        let rows = sqlx::query(
+            "SELECT outcome, COUNT(*) AS count FROM decisions
+             WHERE rule_name = ? GROUP BY outcome",
+        )
+        .bind(rule_name)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut counts = BTreeMap::new();
+        for row in &rows {
+            let outcome: String = row.try_get("outcome")?;
+            let count: i64 = row.try_get("count")?;
+            counts.insert(outcome, u32::try_from(count).unwrap_or(0));
+        }
+        Ok(counts)
+    }
+
+    /// Approval counts by status for one rule.
+    pub async fn approval_status_counts(
+        &self,
+        rule_name: &str,
+    ) -> Result<BTreeMap<String, u32>, AgencyError> {
+        let rows = sqlx::query(
+            "SELECT status, COUNT(*) AS count FROM approvals
+             WHERE rule_name = ? GROUP BY status",
+        )
+        .bind(rule_name)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut counts = BTreeMap::new();
+        for row in &rows {
+            let status: String = row.try_get("status")?;
+            let count: i64 = row.try_get("count")?;
+            counts.insert(status, u32::try_from(count).unwrap_or(0));
+        }
+        Ok(counts)
     }
 
     // -----------------------------------------------------------------------
@@ -1919,6 +1993,135 @@ mod tests {
                 .mark_reminder_fired("rem-early", early.due_at, now)
                 .await
                 .unwrap()
+        );
+    }
+
+    fn sample_approval(
+        id: &str,
+        rule: &str,
+        status: ApprovalStatus,
+        decided: Option<&str>,
+    ) -> Approval {
+        Approval {
+            id: id.into(),
+            decision_id: "d1".into(),
+            rule_name: rule.into(),
+            trigger_id: "t1".into(),
+            title: "Suggestion".into(),
+            body: "Body".into(),
+            status,
+            deliver: DeliverAction::Notify {
+                title: "Suggestion".into(),
+                body: "Body".into(),
+            },
+            evidence: vec![],
+            created_at: at("2026-12-19T12:00:00Z"),
+            decided_at: decided.map(at),
+        }
+    }
+
+    #[tokio::test]
+    async fn learning_queries_count_outcomes_and_order_decisions() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        for (id, rule, status, decided) in [
+            (
+                "a1",
+                "flight.prep",
+                ApprovalStatus::Rejected,
+                Some("2026-12-19T13:00:00Z"),
+            ),
+            (
+                "a2",
+                "flight.prep",
+                ApprovalStatus::Executed,
+                Some("2026-12-19T14:00:00Z"),
+            ),
+            (
+                "a3",
+                "flight.prep",
+                ApprovalStatus::Rejected,
+                Some("2026-12-19T15:00:00Z"),
+            ),
+            ("a4", "flight.prep", ApprovalStatus::Pending, None),
+            (
+                "a5",
+                "flight.prep",
+                ApprovalStatus::Failed,
+                Some("2026-12-19T16:00:00Z"),
+            ),
+            (
+                "a6",
+                "other.rule",
+                ApprovalStatus::Executed,
+                Some("2026-12-19T17:00:00Z"),
+            ),
+        ] {
+            ledger
+                .create_approval(&sample_approval(id, rule, status, decided))
+                .await
+                .unwrap();
+        }
+        let outcomes = ledger
+            .recent_approval_outcomes("flight.prep", 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes,
+            vec![
+                ApprovalStatus::Rejected,
+                ApprovalStatus::Executed,
+                ApprovalStatus::Rejected
+            ],
+            "only decided approvals for this rule, newest first"
+        );
+        assert_eq!(
+            ledger
+                .recent_approval_outcomes("flight.prep", 1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            ledger
+                .recent_approval_outcomes("nobody", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let approvals = ledger.approval_status_counts("flight.prep").await.unwrap();
+        assert_eq!(approvals.get("rejected"), Some(&2));
+        assert_eq!(approvals.get("executed"), Some(&1));
+        assert_eq!(approvals.get("pending"), Some(&1));
+        assert_eq!(approvals.get("failed"), Some(&1));
+
+        for (id, outcome) in [("d1", "suggested"), ("d2", "suggested"), ("d3", "ignored")] {
+            ledger
+                .record_decision(&DecisionRecord {
+                    id: id.into(),
+                    trigger_id: "t".into(),
+                    rule_name: "flight.prep".into(),
+                    rule_version: 1,
+                    score: 0.5,
+                    outcome: outcome.into(),
+                    reason: "test".into(),
+                    evidence: vec![],
+                    context: vec![],
+                    created_at: at("2026-12-19T12:00:00Z"),
+                })
+                .await
+                .unwrap();
+        }
+        let decisions = ledger.decision_outcome_counts("flight.prep").await.unwrap();
+        assert_eq!(decisions.get("suggested"), Some(&2));
+        assert_eq!(decisions.get("ignored"), Some(&1));
+        assert!(
+            ledger
+                .decision_outcome_counts("other.rule")
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

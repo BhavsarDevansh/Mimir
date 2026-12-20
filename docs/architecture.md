@@ -62,7 +62,7 @@ A rule is one `.toml` file in the rules directory (see `docs/rules.md` for all f
 
 1. **Cooldown** (`rule.cooldown` against `rule_state.last_fired_at`) — skipped before any evidence work.
 2. **Evidence** — if the rule declares `evidence`, the engine runs `recall` (query template + tag filter + token budget + budget, default `low`) and reads the named `mental_model` (Hindsight's precomputed living document; cheap).
-3. **Score** (`mimir-agency::scoring`) — deterministic: `0.3 + 0.4*urgency + 0.2*evidence + 0.1*mental_model`, clamped to `0..=1`. Urgency bands for events: ≤2h → 1.0, ≤6h → 0.8, ≤24h → 0.5, ≤72h → 0.2, else 0.1; memory changes → 0.3; timer slots → 0.5; due reminders → 1.0. Evidence = `min(1, count/5)`.
+3. **Score** (`mimir-agency::scoring`) — deterministic: `0.3 + 0.4*urgency + 0.2*evidence + 0.1*mental_model`, clamped to `0..=1`. The rule's cooldown and mode come from the learning adjustment (see below). Urgency bands for events: ≤2h → 1.0, ≤6h → 0.8, ≤24h → 0.5, ≤72h → 0.2, else 0.1; memory changes → 0.3; timer slots → 0.5; due reminders → 1.0. Evidence = `min(1, count/5)`.
 4. **Policy** (`mimir-agency::policy`) — order: cooldown → mode → `min_score` → quiet hours. Modes are `managed` (default; draft waits in the inbox), `autonomous` (safe deliveries proceed; consequential deliveries are routed to the inbox unless `actions.allow_autonomous_side_effects` is enabled), and `prohibited` (record the decision, do nothing). Legacy names `suggest` / `notify` / `ignore` still parse as aliases. Quiet hours downgrade `autonomous` to `managed`.
 5. **Action** — `agent_run` (bounded harness with an allow-listed tool subset; goal and title are `{{var}}` templates over the trigger) or `notify` (fixed templates). Drafting uses `[context]` packs gathered in Rust before the run (`calendar_window` from the ledger with recurring occurrences expanded and conflicts flagged, `weather` through a context provider); context blocks are injected into the prompt as `[context:<source>] …` and recorded on the decision. In `managed` mode (or an `autonomous` rule whose delivery is consequential) the draft and its resolved `DeliverAction` are stored as an approval and the rule's cooldown starts; otherwise the delivery runs immediately, the outcome is retained, and the cooldown starts.
 
@@ -73,6 +73,15 @@ Every evaluated rule produces a `DecisionRecord` (rule name + version, score, ou
 Approvals are the user's inbox: pending, executed, rejected, or failed. `approve` delivers the stored `DeliverAction`, marks the approval executed, and retains a feedback document (`mimir:feedback:<approval-id>`, tags `outcome:accepted`, `rule:<name>`) with plain prose about what the user approved. `reject` retains the rejection (`outcome:rejected`) and delivers nothing. Automatic notifications also retain a feedback document (`outcome:delivered`). Hindsight's consolidation can then synthesize observations and refresh preference mental models from this feedback.
 
 A decision on an approval is claimed in-process before any await and the status write is a conditional transition (`pending → executed/rejected/failed`), so concurrent approve/reject requests on the same suggestion deliver at most once; the second gets a 409 conflict (or `InvalidState` from the engine).
+
+## Learning loop (`mimir-agency::learning`)
+
+Feedback documents give Hindsight's consolidation and preference mental models a record of what the user accepts and rejects. Alongside that, Mimir applies a small, deterministic, auditable adjustment per rule from the user's recent approval decisions (`Ledger::recent_approval_outcomes`: executed/rejected approvals for the rule, newest first, look-back 5).
+
+- Signals are the trailing streak of decisions (`RuleSignals::from_outcomes`); a `pending` or `failed` approval is not a user decision and ends the streak.
+- A rejection streak of 3 stretches a non-zero rule cooldown by 2× (capped at 7 days) and downgrades an `autonomous` rule to `managed` for evaluation (`learning::adjust`, applied to a cloned rule in the engine — the loaded rule is never mutated). The adjustment note is appended to the decision reason (and dry-run report), so `mimir decisions` shows why a rule became more cautious.
+- An acceptance streak of 3 makes no runtime change; `mimir rules stats` reports a promotion hint for `managed` rules. Promotion is always a user edit to the rule file.
+- Evaluation reads the signals from the ledger each time, so the adjustment decays naturally as new decisions arrive; nothing needs resetting. `mimir rules stats` aggregates decision counts (`decisions`), approval counts (`approvals`), fire count and streaks for each loaded rule.
 
 ## Deliveries
 

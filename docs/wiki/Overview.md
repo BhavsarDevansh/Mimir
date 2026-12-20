@@ -135,6 +135,10 @@ By default a rule's suggestion becomes a desktop notification when you approve i
 
 `mimir inbox` shows each suggestion's `deliver=` kind before you approve it; approving runs the stored delivery and records the outcome as feedback. See `docs/rules.md` for the full field reference.
 
+## Mimir learns from your decisions
+
+Every time you approve or reject a suggestion, Mimir remembers it — as plain feedback in Hindsight so the memory system can refine your preferences, and as a deterministic signal it uses itself. If you reject three suggestions from the same rule in a row, Mimir becomes more cautious with that rule: its cooldown (if it has one) is stretched to twice the length (up to a week), and an `autonomous` rule drops back to asking first (`managed`) until your decisions turn around. The reason is written on the decision, so `mimir decisions` shows why. When you accept three suggestions from a `managed` rule in a row, `mimir rules stats` suggests promoting it to `autonomous` — Mimir won't change the rule file for you. Run `mimir rules stats` any time to see per-rule decision counts, approvals, and streaks.
+
 ## Memory hygiene
 
 Because one bank is shared, Mimir is strict about what it writes: prose that reads like a sentence about you or your world goes into the fact content; ids, rule names and event types go into metadata. If you write memory yourself with `mimir memory remember`, write it the same way. Mimir treats memory as read-write: it remembers things, replaces documents with the same id when facts change (re-importing a calendar event, or `memory_remember` with an existing document id), and forgets documents it no longer needs or the user asks it to drop (`mimir memory forget <document-id>`).

@@ -32,9 +32,11 @@ calendar `.ics` → typed `CalendarEvent` + Hindsight document (same stable id) 
 
 ## Known follow-ups
 
-The current direction and delivery order live in `docs/roadmap.md` (memory curation, email sense, learning loop, delivery outbox, structured LLM proposals).
+The current direction and delivery order live in `docs/roadmap.md` (memory curation, email sense, delivery outbox, structured LLM proposals).
 
 Internal reminders live in `mimir-agency::reminder` and the ledger's `reminders` table; `due_reminder_triggers` emits a `reminder_due` trigger only while an enabled `reminder_due` rule exists, and the CLI (`mimir reminders`) plus the typed `create_reminder` tool (in `mimir/src/tools.rs`) create and manage them.
+
+The learning loop lives in `mimir-agency::learning`: the engine reads recent approval outcomes from the ledger on each evaluation and applies a deterministic, audited adjustment (rejection streak stretches cooldowns and downgrades `autonomous` to `managed`; acceptance streaks surface as promotion hints in `mimir rules stats`).
 
 - Richer webhook-driven standing rules (currently tag-subscription `memory_changed`).
 - Hindsight reranker tuning for faster recall (locally: per-budget candidate caps 50/100/300, 4 ONNX threads, 256-token pairs, int8 quantized MiniLM-L-6 — recall now ~1.5–3 s; the harness also caps repeated tool calls at 3 and bounds every run with `max_seconds`).

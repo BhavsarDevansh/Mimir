@@ -191,6 +191,12 @@ pub enum RulesCommand {
         /// The rule name.
         name: String,
     },
+    /// Show per-rule decision/approval history and learning signals.
+    Stats {
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Preview what a rule would do for a trigger, without side effects.
     Test {
         /// The rule name.

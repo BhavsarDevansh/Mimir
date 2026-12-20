@@ -152,6 +152,15 @@ Legacy mode names from earlier versions still parse: `suggest` → `managed`, `n
 
 Ignored and skipped decisions are still audited in `mimir decisions`, including the context packs and evidence used.
 
+## Learning from decisions
+
+Mimir adjusts each rule's effective policy from the user's recent decisions on that rule's suggestions. The signal is the trailing streak in the approvals table (`executed` = accepted, `rejected` = rejected); pending and failed approvals are not decisions and end the streak.
+
+- **Rejection streak of 3 or more** — the rule's cooldown (if it has one) is stretched by 2×, capped at 7 days, and an `autonomous` rule is downgraded to `managed` at runtime. The decision's reason records the adjustment (e.g. `learning: 3 consecutive rejections downgraded autonomous to managed`).
+- **Acceptance streak of 3 or more** — no runtime change; `mimir rules stats` shows a hint that a `managed` rule could be promoted to `autonomous`. Promotion stays your decision (edit `policy.mode`).
+
+The adjustment is recomputed on every evaluation from the last five decisions, so it decays as new decisions arrive, and it never edits the rule file. A rule with no cooldown keeps no cooldown; only its autonomy mode is adjusted. `mimir rules stats` shows the counters, streaks, and any active adjustment per rule.
+
 ## Actions
 
 ### `type = "agent_run"`

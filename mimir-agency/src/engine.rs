@@ -21,11 +21,12 @@ use crate::clock::Clock;
 use crate::context::{ContextBlock, ContextProvider, NoopContextProvider, gather_context};
 use crate::error::AgencyError;
 use crate::feedback::{approval_feedback_doc, delivered_feedback_doc};
+use crate::learning::{self, Adjustment, RuleSignals, STREAK_LOOKBACK};
 use crate::ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger};
 use crate::policy::{self, PolicyDecision};
 use crate::rule::{
-    Rule, RuleAction, RuleDeliver, RuleSet, parse_duration, parse_offset_duration, render_template,
-    render_value_templates, template_vars,
+    PolicyMode, Rule, RuleAction, RuleDeliver, RuleSet, parse_duration, parse_offset_duration,
+    render_template, render_value_templates, template_vars,
 };
 use crate::scoring::{self, Score};
 use crate::trigger::Trigger;
@@ -223,6 +224,17 @@ impl AgencyEngine {
         self.ledger.insert_trigger(trigger, self.clock.now()).await
     }
 
+    /// Read the rule's recent user decisions and derive the learning
+    /// adjustment for this evaluation.
+    async fn learning_adjustment(&self, rule: &Rule) -> Result<Adjustment, AgencyError> {
+        let recent = self
+            .ledger
+            .recent_approval_outcomes(&rule.name, STREAK_LOOKBACK)
+            .await?;
+        let signals: RuleSignals = RuleSignals::from_outcomes(&recent);
+        Ok(learning::adjust(rule, &signals))
+    }
+
     fn rule_lock(&self, rule_name: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.rule_locks.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
@@ -301,7 +313,8 @@ impl AgencyEngine {
         report.matched = true;
 
         let last_fired = self.ledger.rule_last_fired(&rule.name).await?;
-        let cooldown = rule.cooldown_duration();
+        let adjustment = self.learning_adjustment(rule).await?;
+        let cooldown = adjustment.cooldown;
         if policy::in_cooldown(last_fired, now, cooldown) {
             report.outcome = "skipped_cooldown".into();
             report.reason = "rule is in cooldown".into();
@@ -332,7 +345,10 @@ impl AgencyEngine {
         report.has_mental_model = mental_model.is_some();
 
         let local_time = self.clock.local_time();
-        let policy_decision = policy::decide(rule, &score, local_time, last_fired, now, cooldown);
+        let policy_rule = effective_rule(rule, &adjustment);
+        let policy_decision =
+            policy::decide(&policy_rule, &score, local_time, last_fired, now, cooldown);
+        let learning_suffix = learning_suffix(adjustment.note.as_deref());
         let wants_autonomous = match policy_decision {
             PolicyDecision::SkipCooldown => {
                 report.outcome = "skipped_cooldown".into();
@@ -346,7 +362,7 @@ impl AgencyEngine {
             }
             PolicyDecision::Managed { reason } => {
                 report.outcome = "would_manage".into();
-                report.reason = reason;
+                report.reason = format!("{reason}{learning_suffix}");
                 false
             }
             PolicyDecision::Autonomous => {
@@ -413,7 +429,8 @@ impl AgencyEngine {
     ) -> Result<DecisionRecord, AgencyError> {
         let decision_id = Uuid::new_v4().to_string();
         let last_fired = self.ledger.rule_last_fired(&rule.name).await?;
-        let cooldown = rule.cooldown_duration();
+        let adjustment = self.learning_adjustment(rule).await?;
+        let cooldown = adjustment.cooldown;
         if policy::in_cooldown(last_fired, now, cooldown) {
             return Ok(decision_record(
                 decision_id,
@@ -457,14 +474,19 @@ impl AgencyEngine {
         .await;
         let score = scoring::score(trigger, now, evidence.len(), mental_model.is_some());
         let local_time = self.clock.local_time();
-        let policy_decision = policy::decide(rule, &score, local_time, last_fired, now, cooldown);
+        let policy_rule = effective_rule(rule, &adjustment);
+        let policy_decision =
+            policy::decide(&policy_rule, &score, local_time, last_fired, now, cooldown);
+        let learning_suffix = learning_suffix(adjustment.note.as_deref());
 
         let outcome = match policy_decision {
             PolicyDecision::SkipCooldown => DecisionOutcome::SkippedCooldown,
             PolicyDecision::Prohibited { reason } => DecisionOutcome::Ignored { reason },
             decision => {
                 let (wants_autonomous, reason) = match decision {
-                    PolicyDecision::Managed { reason } => (false, reason),
+                    PolicyDecision::Managed { reason } => {
+                        (false, format!("{reason}{learning_suffix}"))
+                    }
                     PolicyDecision::Autonomous => (true, "policy mode autonomous".to_string()),
                     PolicyDecision::SkipCooldown | PolicyDecision::Prohibited { .. } => {
                         unreachable!("handled above")
@@ -789,6 +811,22 @@ impl Drop for ApprovalClaim<'_> {
 }
 
 /// Build the concrete delivery for a rule's draft.
+/// Apply the learning adjustment to a copy of the rule (never mutates the
+/// loaded rule): a rejection streak downgrades `autonomous` to `managed` for
+/// this evaluation.
+fn effective_rule(rule: &Rule, adjustment: &Adjustment) -> Rule {
+    let mut effective = rule.clone();
+    if adjustment.downgrade_autonomous {
+        effective.policy.mode = PolicyMode::Managed;
+    }
+    effective
+}
+
+/// `; note` appended to a `managed` reason when learning adjusted policy.
+fn learning_suffix(note: Option<&str>) -> String {
+    note.map(|note| format!("; {note}")).unwrap_or_default()
+}
+
 fn build_delivery(
     rule: &Rule,
     trigger: &Trigger,
@@ -1783,6 +1821,126 @@ start = "not-a-date"
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].outcome, "suggested");
         assert!(!decisions[0].evidence.is_empty());
+    }
+
+    async fn record_rejected_approvals(engine: &AgencyEngine, rule_name: &str, count: usize) {
+        use crate::ledger::{Approval, ApprovalStatus};
+        let base = now();
+        for index in 0..count {
+            let decided_at = base - chrono::Duration::minutes(index as i64 + 1);
+            engine
+                .ledger()
+                .create_approval(&Approval {
+                    id: format!("{rule_name}-rejected-{index}"),
+                    decision_id: format!("d-{index}"),
+                    rule_name: rule_name.to_string(),
+                    trigger_id: "t".into(),
+                    title: "Suggestion".into(),
+                    body: "Body".into(),
+                    status: ApprovalStatus::Rejected,
+                    deliver: DeliverAction::Notify {
+                        title: "Suggestion".into(),
+                        body: "Body".into(),
+                    },
+                    evidence: vec![],
+                    created_at: decided_at,
+                    decided_at: Some(decided_at),
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rejection_streak_downgrades_an_autonomous_rule_to_managed() {
+        let rule = r#"
+name = "flight.auto"
+cooldown = "12h"
+[trigger]
+kind = "event_upcoming"
+within = "24h"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Flight: {{title}}"
+body = "{{time}}"
+"#;
+        let fx = fixture(&[rule], FakeAgent::new("unused")).await;
+        record_rejected_approvals(&fx.engine, "flight.auto", 3).await;
+        let trigger = flight_trigger(5);
+
+        // Dry run shows the learning reason without side effects.
+        let parsed = RuleSet::parse_rule(rule).unwrap();
+        let report = fx.engine.dry_run(&parsed, &trigger, true).await.unwrap();
+        assert_eq!(report.outcome, "would_manage");
+        assert!(
+            report.reason.contains("downgraded autonomous to managed"),
+            "{}",
+            report.reason
+        );
+
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, "suggested");
+        assert!(
+            records[0]
+                .reason
+                .contains("3 consecutive rejections downgraded autonomous to managed"),
+            "{}",
+            records[0].reason
+        );
+        assert!(
+            fx.notifier.sent().is_empty(),
+            "a downgraded rule must wait for approval"
+        );
+        assert_eq!(fx.engine.pending_approvals().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejection_streak_stretches_cooldown_past_the_base_window() {
+        let rule = r#"
+name = "flight.prep"
+cooldown = "1h"
+[trigger]
+kind = "event_upcoming"
+within = "24h"
+[policy]
+mode = "managed"
+[action]
+type = "notify"
+title = "Flight: {{title}}"
+body = "{{time}}"
+"#;
+        let fx = fixture(&[rule], FakeAgent::new("unused")).await;
+        fx.engine
+            .ledger()
+            .touch_rule_fired("flight.prep", now() - chrono::Duration::minutes(90))
+            .await
+            .unwrap();
+        record_rejected_approvals(&fx.engine, "flight.prep", 3).await;
+
+        let trigger = flight_trigger(5);
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(
+            records[0].outcome, "skipped_cooldown",
+            "90m is inside the stretched 2h cooldown: {}",
+            records[0].reason
+        );
+
+        // With only two rejections the base 1h cooldown applies and the rule
+        // would proceed.
+        let fx = fixture(&[rule], FakeAgent::new("unused")).await;
+        fx.engine
+            .ledger()
+            .touch_rule_fired("flight.prep", now() - chrono::Duration::minutes(90))
+            .await
+            .unwrap();
+        record_rejected_approvals(&fx.engine, "flight.prep", 2).await;
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "suggested");
     }
 
     #[tokio::test]

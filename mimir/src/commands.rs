@@ -650,6 +650,20 @@ fn rule_trigger_summary(rule: &Rule) -> String {
     }
 }
 
+fn format_counts(counts: Option<&serde_json::Map<String, serde_json::Value>>) -> String {
+    let Some(counts) = counts else {
+        return "-".to_string();
+    };
+    if counts.is_empty() {
+        return "-".to_string();
+    }
+    counts
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn rule_action_summary(rule: &Rule) -> &'static str {
     use mimir_agency::rule::RuleAction;
     match &rule.action {
@@ -748,6 +762,65 @@ async fn cmd_rules(config_arg: Option<&PathBuf>, command: Option<RulesCommand>) 
                 "{}",
                 toml::to_string_pretty(rule).context("rendering rule")?
             );
+            Ok(())
+        }
+        RulesCommand::Stats { json } => {
+            use mimir_agency::learning::{STREAK_LOOKBACK, adjust, promotion_hint};
+            let ledger = Ledger::open(&config.ledger_path())
+                .await
+                .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
+            let mut rows = Vec::new();
+            for rule in set.rules() {
+                let signals = mimir_agency::RuleSignals::from_outcomes(
+                    &ledger
+                        .recent_approval_outcomes(&rule.name, STREAK_LOOKBACK)
+                        .await?,
+                );
+                let adjustment = adjust(rule, &signals);
+                let note = match (adjustment.note, promotion_hint(rule, &signals)) {
+                    (Some(adjust), Some(hint)) => Some(format!("{adjust}; {hint}")),
+                    (adjust, hint) => adjust.or(hint),
+                };
+                rows.push(json!({
+                    "rule": rule.name,
+                    "mode": rule.policy.mode.as_str(),
+                    "enabled": rule.enabled,
+                    "fire_count": ledger.rule_fire_count(&rule.name).await?,
+                    "last_fired_at": ledger.rule_last_fired(&rule.name).await?,
+                    "decisions": ledger.decision_outcome_counts(&rule.name).await?,
+                    "approvals": ledger.approval_status_counts(&rule.name).await?,
+                    "signals": signals,
+                    "note": note,
+                }));
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            if rows.is_empty() {
+                println!(
+                    "No rules loaded from {}. Add .toml rule files or run `mimir init`.",
+                    config.rules_dir().display()
+                );
+                return Ok(());
+            }
+            for row in &rows {
+                let decisions = format_counts(row["decisions"].as_object());
+                let approvals = format_counts(row["approvals"].as_object());
+                println!(
+                    "{:<24}  {:<10}  fired={}  decisions: {}  approvals: {}  accept_streak={} reject_streak={}",
+                    row["rule"].as_str().unwrap_or("?"),
+                    row["mode"].as_str().unwrap_or("?"),
+                    row["fire_count"],
+                    decisions,
+                    approvals,
+                    row["signals"]["acceptance_streak"],
+                    row["signals"]["rejection_streak"],
+                );
+                if let Some(note) = row["note"].as_str() {
+                    println!("    {note}");
+                }
+            }
             Ok(())
         }
         RulesCommand::Test {

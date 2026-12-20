@@ -270,6 +270,21 @@ async fn flow(config: &Path, ics: &Path, server: &MockServer) -> anyhow::Result<
     assert_eq!(first["outcome"], "suggested");
     assert!(!first["evidence"].as_array().unwrap().is_empty());
 
+    // 8b. rule stats show the decision and the accepted approval.
+    let out = run_mimir(config, &["rules", "stats", "--json"]).await;
+    assert!(out.status.success(), "rules stats failed: {}", stderr(&out));
+    let stats = json_output(&out).await;
+    let flight_stats = stats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["rule"] == "flight.prep")
+        .expect("flight.prep stats row");
+    assert_eq!(flight_stats["decisions"]["suggested"], 1);
+    assert_eq!(flight_stats["approvals"]["executed"], 1);
+    assert_eq!(flight_stats["signals"]["acceptance_streak"], 1);
+    assert_eq!(flight_stats["signals"]["rejection_streak"], 0);
+
     // 9. events list has the imported event.
     let out = run_mimir(config, &["events", "--json"]).await;
     let events = json_output(&out).await;

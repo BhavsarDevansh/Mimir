@@ -35,6 +35,7 @@ Both work without the daemon; they need only the config and Hindsight.
 |---|---|
 | `mimir rules list [--json]` | List loaded rules with enabled state, policy mode, trigger, and action. |
 | `mimir rules show <name>` | Print one rule as TOML. |
+| `mimir rules stats [--json]` | Per-rule learning view: fire count, decision counts by outcome, approval counts by status, trailing acceptance/rejection streaks, and any active learning adjustment or promotion hint. |
 | `mimir rules test <name> [--trigger file.json\|-] [--no-agent] [--json]` | Preview what the rule would do for a trigger (evidence, context packs, score, policy, draft, delivery target) without writing the ledger, queueing approvals, running the deliverer, or retaining feedback. Timer rules use the current time when `--trigger` is omitted; `--no-agent` skips the LLM and shows the rendered goal. |
 
 ## Memory

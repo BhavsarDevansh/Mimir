@@ -1,4 +1,5 @@
-//! Turns upcoming calendar records into `event.upcoming` triggers.
+//! Turns scheduled records — upcoming calendar events, timer rules, and
+//! internal reminders — into triggers.
 
 use std::time::Duration;
 
@@ -7,9 +8,15 @@ use chrono::{DateTime, FixedOffset, Utc};
 use crate::error::AgencyError;
 use crate::event::CalendarEvent;
 use crate::ledger::Ledger;
+use crate::reminder::Reminder;
 use crate::rule::{Rule, RuleTriggerKind};
 use crate::schedule::Schedule;
-use crate::trigger::{EventUpcoming, TimerFired, Trigger, TriggerKind, TriggerPayload};
+use crate::trigger::{
+    EventUpcoming, ReminderDue, TimerFired, Trigger, TriggerKind, TriggerPayload,
+};
+
+/// Maximum reminders emitted in one scheduler tick.
+pub const MAX_REMINDERS_PER_TICK: u32 = 50;
 
 /// Build the `event.upcoming` trigger for a calendar event.
 ///
@@ -108,6 +115,57 @@ pub fn due_timer_triggers(
         ));
     }
     triggers
+}
+
+/// Build the `reminder.due` trigger for a reminder coming due.
+///
+/// The dedupe key is `reminder.due:<reminder id>:<due_at unix seconds>`, so a
+/// reminder fires once per due time — and snoozing it (which moves `due_at`)
+/// lets it fire again at the new time.
+pub fn reminder_due_trigger(reminder: &Reminder, now: DateTime<Utc>) -> Trigger {
+    Trigger::new(
+        TriggerKind::Reminder,
+        format!(
+            "reminder.due:{}:{}",
+            reminder.id,
+            reminder.due_at.timestamp()
+        ),
+        now,
+        vec!["src:mimir".into(), "kind:reminder".into()],
+        TriggerPayload::ReminderDue(ReminderDue {
+            reminder_id: reminder.id.clone(),
+            title: reminder.title.clone(),
+            due_at: reminder.due_at,
+            notes: reminder.notes.clone(),
+            source: reminder.source.clone(),
+            source_document: reminder.source_document.clone(),
+            snooze_count: reminder.snooze_count,
+        }),
+    )
+}
+
+/// Reminder triggers that are due at `now`.
+///
+/// Reminders are only emitted when at least one enabled `reminder_due` rule
+/// exists, so a due reminder is never consumed silently while no rule can act
+/// on it (the caller marks each emitted reminder fired via
+/// [`Ledger::mark_reminder_fired`]).
+pub async fn due_reminder_triggers(
+    ledger: &Ledger,
+    rules: &[Rule],
+    now: DateTime<Utc>,
+) -> Result<Vec<Trigger>, AgencyError> {
+    let has_rule = rules
+        .iter()
+        .any(|rule| rule.enabled && rule.trigger.kind == RuleTriggerKind::ReminderDue);
+    if !has_rule {
+        return Ok(Vec::new());
+    }
+    let due = ledger.due_reminders(now, MAX_REMINDERS_PER_TICK).await?;
+    Ok(due
+        .iter()
+        .map(|reminder| reminder_due_trigger(reminder, now))
+        .collect())
 }
 
 #[cfg(test)]
@@ -331,6 +389,121 @@ body = "{{time}}"
         assert!(
             ledger.insert_trigger(&second, now).await.unwrap(),
             "a rescheduled event must be able to trigger again"
+        );
+    }
+
+    const REMINDER_RULE: &str = r#"
+name = "reminder.due"
+[trigger]
+kind = "reminder_due"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Reminder: {{reminder_title}}"
+body = "{{reminder_notes}}"
+"#;
+
+    #[tokio::test]
+    async fn due_reminder_triggers_only_fire_when_a_rule_exists() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let created = at("2026-12-20T11:00:00Z");
+        let now = at("2026-12-20T12:00:00Z");
+        let reminder = Reminder::new(
+            "Check visa",
+            at("2026-12-20T11:30:00Z"),
+            "tool",
+            Some("For the trip"),
+            Some("mimir:email:1"),
+            created,
+        )
+        .unwrap();
+        ledger.create_reminder(&reminder).await.unwrap();
+
+        // No reminder rule: nothing is emitted, so the reminder is not consumed.
+        assert!(
+            due_reminder_triggers(&ledger, &[], now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let rule = timer_rule(REMINDER_RULE);
+        let triggers = due_reminder_triggers(&ledger, std::slice::from_ref(&rule), now)
+            .await
+            .unwrap();
+        assert_eq!(triggers.len(), 1);
+        let trigger = &triggers[0];
+        assert_eq!(trigger.kind, TriggerKind::Reminder);
+        assert_eq!(
+            trigger.dedupe_key,
+            format!(
+                "reminder.due:{}:{}",
+                reminder.id,
+                reminder.due_at.timestamp()
+            )
+        );
+        assert!(trigger.tags.contains(&"kind:reminder".to_string()));
+        match &trigger.payload {
+            TriggerPayload::ReminderDue(payload) => {
+                assert_eq!(payload.reminder_id, reminder.id);
+                assert_eq!(payload.title, "Check visa");
+                assert_eq!(payload.due_at, reminder.due_at);
+                assert_eq!(payload.notes.as_deref(), Some("For the trip"));
+                assert_eq!(payload.source, "tool");
+                assert_eq!(payload.source_document.as_deref(), Some("mimir:email:1"));
+                assert_eq!(payload.snooze_count, 0);
+            }
+            other => panic!("expected reminder payload, got {other:?}"),
+        }
+        assert_eq!(trigger.anchor(), Some(reminder.due_at));
+
+        // Before its due time: no trigger.
+        let earlier = at("2026-12-20T11:00:00Z");
+        assert!(
+            due_reminder_triggers(&ledger, std::slice::from_ref(&rule), earlier)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // After firing and snoozing, the reminder fires again with a new key.
+        assert!(
+            ledger
+                .mark_reminder_fired(&reminder.id, reminder.due_at, now)
+                .await
+                .unwrap()
+        );
+        let snoozed_until = at("2026-12-20T13:00:00Z");
+        assert!(
+            ledger
+                .snooze_reminder(&reminder.id, snoozed_until, now)
+                .await
+                .unwrap()
+        );
+        let after_snooze = at("2026-12-20T13:01:00Z");
+        let triggers = due_reminder_triggers(&ledger, std::slice::from_ref(&rule), after_snooze)
+            .await
+            .unwrap();
+        assert_eq!(triggers.len(), 1);
+        assert_ne!(triggers[0].dedupe_key, trigger.dedupe_key);
+        match &triggers[0].payload {
+            TriggerPayload::ReminderDue(payload) => {
+                assert_eq!(payload.due_at, snoozed_until);
+                assert_eq!(payload.snooze_count, 1);
+            }
+            other => panic!("expected reminder payload, got {other:?}"),
+        }
+        assert!(
+            ledger.insert_trigger(trigger, now).await.unwrap(),
+            "first slot is new"
+        );
+        assert!(
+            ledger
+                .insert_trigger(&triggers[0], after_snooze)
+                .await
+                .unwrap(),
+            "snoozed slot is a distinct dedupe key"
         );
     }
 }

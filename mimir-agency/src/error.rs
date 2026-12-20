@@ -20,6 +20,9 @@ pub enum AgencyError {
     /// The requested operation is not valid in the record's current state.
     #[error("invalid state: {0}")]
     InvalidState(String),
+    /// The caller supplied an invalid value.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
     /// A bounded agent run failed.
     #[error("agent run failed: {0}")]
     Agent(String),

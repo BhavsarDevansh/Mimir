@@ -45,6 +45,8 @@ pub fn urgency(trigger: &Trigger, now: DateTime<Utc>) -> f64 {
         // A timer slot is due by design; mid-band baseline so standing rules
         // pass modest score floors without outranking imminent events.
         TriggerPayload::Timer(_) => 0.5,
+        // A reminder is due now: the most urgent thing Mimir can hold.
+        TriggerPayload::ReminderDue(_) => 1.0,
     }
 }
 
@@ -145,5 +147,27 @@ mod tests {
             }),
         );
         assert_eq!(urgency(&t, now), 0.3);
+    }
+
+    #[test]
+    fn due_reminder_has_top_urgency() {
+        let now = at("2026-12-19T12:00:00Z");
+        let t = Trigger::new(
+            TriggerKind::Reminder,
+            "reminder.due:r1:1",
+            now,
+            vec![],
+            TriggerPayload::ReminderDue(crate::trigger::ReminderDue {
+                reminder_id: "r1".into(),
+                title: "Check visa".into(),
+                due_at: now,
+                notes: None,
+                source: "cli".into(),
+                source_document: None,
+                snooze_count: 0,
+            }),
+        );
+        assert_eq!(urgency(&t, now), 1.0);
+        assert!(score(&t, now, 0, false).total >= 0.7);
     }
 }

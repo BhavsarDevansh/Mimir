@@ -2,8 +2,9 @@
 //! needs in order to run safely, never a knowledge store.
 //!
 //! Tables: calendar events (the minimal typed record a rule can key on),
-//! triggers (deduped inbox), decisions (audit with evidence ids), approvals
-//! (the user's inbox), rule state (cooldowns), and webhook dedupe.
+//! reminders (Mimir's own scheduler items), triggers (deduped inbox),
+//! decisions (audit with evidence ids), approvals (the user's inbox), rule
+//! state (cooldowns), webhook dedupe, and cursors.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -18,6 +19,7 @@ use crate::actions::DeliverAction;
 use crate::context::ContextBlock;
 use crate::error::AgencyError;
 use crate::event::{CalendarEvent, EventKind};
+use crate::reminder::{Reminder, ReminderStatus};
 use crate::trigger::{Trigger, TriggerKind, TriggerPayload};
 
 fn fmt_ts(ts: DateTime<Utc>) -> String {
@@ -136,6 +138,8 @@ pub struct RetentionPolicy {
     pub webhook_events: chrono::Duration,
     /// Decisions are removed after this age.
     pub decisions: chrono::Duration,
+    /// Done/cancelled reminders are removed after this age.
+    pub closed_reminders: chrono::Duration,
 }
 
 impl Default for RetentionPolicy {
@@ -144,6 +148,7 @@ impl Default for RetentionPolicy {
             processed_triggers: chrono::Duration::days(30),
             webhook_events: chrono::Duration::days(30),
             decisions: chrono::Duration::days(180),
+            closed_reminders: chrono::Duration::days(180),
         }
     }
 }
@@ -157,6 +162,8 @@ pub struct Pruned {
     pub webhook_events: u64,
     /// Decisions deleted.
     pub decisions: u64,
+    /// Closed (done/cancelled) reminders deleted.
+    pub reminders: u64,
 }
 
 /// The operational ledger.
@@ -239,6 +246,19 @@ const SCHEMA: &[&str] = &[
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS reminders (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        notes TEXT,
+        due_at TEXT NOT NULL,
+        status TEXT NOT NULL,
+        source TEXT NOT NULL,
+        source_document TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        fired_at TEXT,
+        snooze_count INTEGER NOT NULL DEFAULT 0
     )",
 ];
 
@@ -899,6 +919,193 @@ impl Ledger {
     }
 
     // -----------------------------------------------------------------------
+    // Reminders
+    // -----------------------------------------------------------------------
+
+    /// Store a new reminder.
+    pub async fn create_reminder(&self, reminder: &Reminder) -> Result<(), AgencyError> {
+        sqlx::query(
+            "INSERT INTO reminders (id, title, notes, due_at, status, source, source_document,
+                created_at, updated_at, fired_at, snooze_count)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&reminder.id)
+        .bind(&reminder.title)
+        .bind(&reminder.notes)
+        .bind(fmt_ts(reminder.due_at))
+        .bind(reminder.status.as_str())
+        .bind(&reminder.source)
+        .bind(&reminder.source_document)
+        .bind(fmt_ts(reminder.created_at))
+        .bind(fmt_ts(reminder.updated_at))
+        .bind(reminder.fired_at.map(fmt_ts))
+        .bind(i64::from(reminder.snooze_count))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Fetch a reminder by id.
+    pub async fn reminder(&self, id: &str) -> Result<Option<Reminder>, AgencyError> {
+        let row = sqlx::query(
+            "SELECT id, title, notes, due_at, status, source, source_document,
+                created_at, updated_at, fired_at, snooze_count
+             FROM reminders WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(Self::row_to_reminder).transpose()
+    }
+
+    fn row_to_reminder(row: &sqlx::sqlite::SqliteRow) -> Result<Reminder, AgencyError> {
+        let status_raw: String = row.try_get("status")?;
+        let status = ReminderStatus::parse(&status_raw).ok_or_else(|| {
+            AgencyError::Ledger(format!("invalid stored reminder status `{status_raw}`"))
+        })?;
+        let snooze_count: i64 = row.try_get("snooze_count")?;
+        Ok(Reminder {
+            id: row.try_get("id")?,
+            title: row.try_get("title")?,
+            notes: row.try_get("notes")?,
+            due_at: parse_ts(row.try_get("due_at")?)?,
+            status,
+            source: row.try_get("source")?,
+            source_document: row.try_get("source_document")?,
+            created_at: parse_ts(row.try_get("created_at")?)?,
+            updated_at: parse_ts(row.try_get("updated_at")?)?,
+            fired_at: parse_opt_ts(row.try_get("fired_at")?)?,
+            snooze_count: u32::try_from(snooze_count).unwrap_or(0),
+        })
+    }
+
+    /// List reminders. By default only open ones (pending or fired) by due
+    /// time; with `include_closed`, every reminder, most recently updated
+    /// first.
+    pub async fn reminders(
+        &self,
+        include_closed: bool,
+        limit: u32,
+    ) -> Result<Vec<Reminder>, AgencyError> {
+        let limit = i64::from(limit.clamp(1, 500));
+        let rows = if include_closed {
+            sqlx::query(
+                "SELECT id, title, notes, due_at, status, source, source_document,
+                    created_at, updated_at, fired_at, snooze_count
+                 FROM reminders ORDER BY updated_at DESC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, title, notes, due_at, status, source, source_document,
+                    created_at, updated_at, fired_at, snooze_count
+                 FROM reminders WHERE status IN ('pending', 'fired')
+                 ORDER BY due_at ASC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        rows.iter().map(Self::row_to_reminder).collect()
+    }
+
+    /// Pending reminders whose due time is at or before `now`, oldest first.
+    pub async fn due_reminders(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<Reminder>, AgencyError> {
+        let limit = i64::from(limit.clamp(1, 500));
+        let rows = sqlx::query(
+            "SELECT id, title, notes, due_at, status, source, source_document,
+                created_at, updated_at, fired_at, snooze_count
+             FROM reminders WHERE status = 'pending' AND due_at <= ?
+             ORDER BY due_at ASC LIMIT ?",
+        )
+        .bind(fmt_ts(now))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(Self::row_to_reminder).collect()
+    }
+
+    /// Mark a pending reminder fired if its due time is still `due_at`.
+    ///
+    /// Returns `true` when this call made the transition, so a concurrent
+    /// snooze (which moved `due_at`) is never clobbered.
+    pub async fn mark_reminder_fired(
+        &self,
+        id: &str,
+        due_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AgencyError> {
+        let result = sqlx::query(
+            "UPDATE reminders SET status = 'fired', fired_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'pending' AND due_at = ?",
+        )
+        .bind(fmt_ts(now))
+        .bind(fmt_ts(now))
+        .bind(id)
+        .bind(fmt_ts(due_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Re-arm an open reminder at `until`.
+    pub async fn snooze_reminder(
+        &self,
+        id: &str,
+        until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AgencyError> {
+        let result = sqlx::query(
+            "UPDATE reminders
+             SET due_at = ?, status = 'pending', fired_at = NULL, updated_at = ?,
+                 snooze_count = snooze_count + 1
+             WHERE id = ? AND status IN ('pending', 'fired')",
+        )
+        .bind(fmt_ts(until))
+        .bind(fmt_ts(now))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Close an open reminder as done.
+    pub async fn complete_reminder(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AgencyError> {
+        let result = sqlx::query(
+            "UPDATE reminders SET status = 'done', updated_at = ?
+             WHERE id = ? AND status IN ('pending', 'fired')",
+        )
+        .bind(fmt_ts(now))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Cancel an open reminder.
+    pub async fn cancel_reminder(&self, id: &str, now: DateTime<Utc>) -> Result<bool, AgencyError> {
+        let result = sqlx::query(
+            "UPDATE reminders SET status = 'cancelled', updated_at = ?
+             WHERE id = ? AND status IN ('pending', 'fired')",
+        )
+        .bind(fmt_ts(now))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    // -----------------------------------------------------------------------
     // Webhook dedupe
     // -----------------------------------------------------------------------
 
@@ -982,10 +1189,18 @@ impl Ledger {
             .execute(&self.pool)
             .await?
             .rows_affected();
+        let reminders = sqlx::query(
+            "DELETE FROM reminders WHERE status IN ('done', 'cancelled') AND updated_at < ?",
+        )
+        .bind(fmt_ts(now - policy.closed_reminders))
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
         Ok(Pruned {
             triggers,
             webhook_events,
             decisions,
+            reminders,
         })
     }
 }
@@ -1474,15 +1689,60 @@ mod tests {
         ledger.record_decision(&old_decision).await.unwrap();
         ledger.record_decision(&fresh_decision).await.unwrap();
 
+        // Old closed reminder, old open reminder, and a fresh closed reminder.
+        let old_done = Reminder {
+            id: "rem-old-done".into(),
+            title: "Old done".into(),
+            notes: None,
+            due_at: at("2026-05-01T09:00:00Z"),
+            status: ReminderStatus::Done,
+            source: "cli".into(),
+            source_document: None,
+            created_at: at("2026-05-01T08:00:00Z"),
+            updated_at: at("2026-05-01T10:00:00Z"),
+            fired_at: None,
+            snooze_count: 0,
+        };
+        let old_pending_reminder = Reminder {
+            id: "rem-old-pending".into(),
+            title: "Old pending".into(),
+            created_at: at("2026-05-01T08:00:00Z"),
+            updated_at: at("2026-05-01T08:00:00Z"),
+            status: ReminderStatus::Pending,
+            ..old_done.clone()
+        };
+        let fresh_done = Reminder {
+            id: "rem-fresh-done".into(),
+            title: "Fresh done".into(),
+            created_at: at("2026-12-18T08:00:00Z"),
+            updated_at: at("2026-12-18T10:00:00Z"),
+            status: ReminderStatus::Done,
+            ..old_done.clone()
+        };
+        for reminder in [&old_done, &old_pending_reminder, &fresh_done] {
+            ledger.create_reminder(reminder).await.unwrap();
+        }
+
         let pruned = ledger.prune(now, RetentionPolicy::default()).await.unwrap();
         assert_eq!(
             pruned,
             Pruned {
                 triggers: 1,
                 webhook_events: 1,
-                decisions: 1
+                decisions: 1,
+                reminders: 1
             }
         );
+        let reminder_ids: Vec<String> = ledger
+            .reminders(true, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|reminder| reminder.id)
+            .collect();
+        assert!(!reminder_ids.contains(&"rem-old-done".to_string()));
+        assert!(reminder_ids.contains(&"rem-old-pending".to_string()));
+        assert!(reminder_ids.contains(&"rem-fresh-done".to_string()));
 
         // Pending triggers survive; the fresh ones survive; old ones are gone.
         let pending = ledger.pending_triggers().await.unwrap();
@@ -1558,5 +1818,107 @@ mod tests {
         ledger.insert_trigger(&trigger, now).await.unwrap();
         let pending = ledger.pending_triggers().await.unwrap();
         assert_eq!(pending, vec![trigger]);
+    }
+
+    fn sample_reminder(id: &str, due: &str, now: DateTime<Utc>) -> Reminder {
+        Reminder::new(&format!("Reminder {id}"), at(due), "cli", None, None, now).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reminders_round_trip_and_filter_by_status_and_due() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let now = at("2026-12-20T12:00:00Z");
+        let mut early = sample_reminder("early", "2026-12-20T11:00:00Z", now);
+        early.id = "rem-early".into();
+        early.notes = Some("Notes".into());
+        early.source_document = Some("mimir:email:1".into());
+        let mut later = sample_reminder("later", "2026-12-21T09:00:00Z", now);
+        later.id = "rem-later".into();
+        ledger.create_reminder(&early).await.unwrap();
+        ledger.create_reminder(&later).await.unwrap();
+
+        assert_eq!(
+            ledger.reminder("rem-early").await.unwrap(),
+            Some(early.clone())
+        );
+        assert_eq!(ledger.reminder("missing").await.unwrap(), None);
+
+        // Open reminders are due-ordered; only due ones are returned by due_reminders.
+        let open = ledger.reminders(false, 10).await.unwrap();
+        assert_eq!(
+            open.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["rem-early", "rem-later"]
+        );
+        let due = ledger.due_reminders(now, 10).await.unwrap();
+        assert_eq!(
+            due.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["rem-early"]
+        );
+
+        // Firing is conditional on the due time; a snoozed reminder re-arms.
+        assert!(
+            ledger
+                .mark_reminder_fired("rem-later", later.due_at, now)
+                .await
+                .unwrap()
+        );
+        let fired = ledger.reminder("rem-later").await.unwrap().unwrap();
+        assert_eq!(fired.status, ReminderStatus::Fired);
+        assert_eq!(fired.fired_at, Some(now));
+
+        let snoozed_until = at("2026-12-22T09:00:00Z");
+        assert!(
+            ledger
+                .snooze_reminder("rem-later", snoozed_until, now)
+                .await
+                .unwrap()
+        );
+        let rearmed = ledger.reminder("rem-later").await.unwrap().unwrap();
+        assert_eq!(rearmed.status, ReminderStatus::Pending);
+        assert_eq!(rearmed.due_at, snoozed_until);
+        assert_eq!(rearmed.fired_at, None);
+        assert_eq!(rearmed.snooze_count, 1);
+
+        // A snooze that moved due_at blocks the stale fired transition.
+        assert!(
+            !ledger
+                .mark_reminder_fired("rem-later", later.due_at, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            ledger
+                .mark_reminder_fired("rem-later", snoozed_until, now)
+                .await
+                .unwrap()
+        );
+
+        // Closing moves open reminders to done/cancelled; closed ones cannot be closed again.
+        assert!(ledger.complete_reminder("rem-early", now).await.unwrap());
+        assert!(!ledger.complete_reminder("rem-early", now).await.unwrap());
+        assert!(ledger.cancel_reminder("rem-later", now).await.unwrap());
+        assert!(!ledger.cancel_reminder("rem-later", now).await.unwrap());
+        assert!(ledger.reminders(false, 10).await.unwrap().is_empty());
+        assert_eq!(ledger.reminders(true, 10).await.unwrap().len(), 2);
+        // Closed reminders no longer fire or snooze.
+        assert!(
+            ledger
+                .due_reminders(at("2027-01-01T00:00:00Z"), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !ledger
+                .snooze_reminder("rem-early", snoozed_until, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !ledger
+                .mark_reminder_fired("rem-early", early.due_at, now)
+                .await
+                .unwrap()
+        );
     }
 }

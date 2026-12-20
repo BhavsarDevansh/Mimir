@@ -54,6 +54,7 @@ impl From<AgencyError> for ApiError {
     fn from(err: AgencyError) -> Self {
         let status = match &err {
             AgencyError::NotFound(_) => StatusCode::NOT_FOUND,
+            AgencyError::InvalidInput(_) => StatusCode::BAD_REQUEST,
             AgencyError::InvalidState(_) => StatusCode::CONFLICT,
             AgencyError::Memory(_) | AgencyError::Notify(_) | AgencyError::Delivery(_) => {
                 StatusCode::BAD_GATEWAY

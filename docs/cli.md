@@ -6,7 +6,7 @@ Every command accepts `--config <path>` to override the config file.
 
 | Command | Description |
 |---|---|
-| `mimir init` | Write the example config (if absent, with a generated `webhook_secret`) and example rule, create the data and rules directories, and print next steps. |
+| `mimir init` | Write the example config (if absent, with a generated `webhook_secret`) and example rules (`flight_prep.toml`, `reminder_due.toml`), create the data and rules directories, and print next steps. |
 | `mimir start` | Spawn `mimir daemon` detached with output appended to `<data_dir>/mimir.log`, wait until `/status` answers. |
 | `mimir daemon` | Run the daemon in the foreground (used by `start`, launchd, systemd, tests). |
 | `mimir stop` | Ask the daemon to shut down (`POST /shutdown`) and wait for it to exit. |
@@ -45,6 +45,20 @@ Both work without the daemon; they need only the config and Hindsight.
 | `mimir memory reflect <query> [--tags a,b] [--json]` | Ask Hindsight to synthesize an answer. |
 | `mimir memory remember <content> [--tags a,b] [--document-id id] [--context text] [--wait] [--json]` | Retain a document (default id `mimir:harness:<uuid>`, tag `src:mimir`). Reusing a `--document-id` replaces it; `--wait` waits for extraction. |
 | `mimir memory forget <document-id> [--json]` | Delete a document and everything derived from it (idempotent). |
+
+## Reminders
+
+Mimir's own scheduler items, stored in the ledger (no daemon needed to manage them; the running daemon picks new reminders up on its next scheduler tick). Reminders created through the CLI use source `cli`; the agent's `create_reminder` tool uses source `tool` and can record a `source_document` for provenance.
+
+| Command | Description |
+|---|---|
+| `mimir reminders [list] [--all] [--limit N] [--json]` | Open reminders (pending or fired) ordered by due time; `--all` lists every reminder most recently updated first. |
+| `mimir reminders add <title> (--in <duration> \| --at <RFC 3339>) [--notes text] [--source-document id] [--json]` | Add a reminder due after a duration (`3d`, `6h`, `2h 30m`) or at an absolute time. Due times more than an hour in the past or more than five years ahead are rejected. |
+| `mimir reminders snooze <id> <duration> [--json]` | Postpone an open reminder by a duration from its due time (or from now if it is already overdue); it re-arms as pending and fires again at the new time. |
+| `mimir reminders done <id> [--json]` | Close an open reminder as done. |
+| `mimir reminders cancel <id> [--json]` | Cancel an open reminder. |
+
+When a reminder is due the scheduler emits a `reminder.due` trigger and marks the reminder fired; a rule with `kind = "reminder_due"` decides what happens (the `reminder_due.toml` example notifies automatically). Reminders are only emitted while an enabled `reminder_due` rule exists. Closed reminders older than the retention window (180 days) are pruned with the rest of the ledger history.
 
 ## Hooks and diagnostics
 

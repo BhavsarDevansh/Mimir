@@ -36,6 +36,8 @@ pub enum RuleTriggerKind {
     MemoryChanged,
     /// A scheduled time (standing rules such as a morning brief).
     Timer,
+    /// An internal reminder coming due.
+    ReminderDue,
 }
 
 /// The trigger half of a rule.
@@ -93,6 +95,7 @@ impl RuleTrigger {
             }
             // Each timer rule gets its own trigger, named after the rule.
             (RuleTriggerKind::Timer, TriggerPayload::Timer(payload)) => payload.rule == rule_name,
+            (RuleTriggerKind::ReminderDue, TriggerPayload::ReminderDue(_)) => true,
             _ => false,
         }
     }
@@ -613,6 +616,23 @@ pub fn template_vars(trigger: &Trigger, rule_name: &str) -> BTreeMap<&'static st
             vars.insert("schedule", t.schedule.clone());
             vars.insert("rule", t.rule.clone());
         }
+        TriggerPayload::ReminderDue(r) => {
+            vars.insert("reminder_id", r.reminder_id.clone());
+            vars.insert("reminder_title", r.title.clone());
+            vars.insert("reminder_due", r.due_at.to_rfc3339());
+            vars.insert("reminder_notes", r.notes.clone().unwrap_or_default());
+            vars.insert("reminder_source", r.source.clone());
+            vars.insert(
+                "reminder_document",
+                r.source_document.clone().unwrap_or_default(),
+            );
+            // Aliases so reminder rules can share `{{title}}`, `{{date}}`,
+            // `{{time}}`, and `{{document_id}}` with event rules.
+            vars.insert("title", r.title.clone());
+            vars.insert("date", r.due_at.format("%A %-d %B %Y").to_string());
+            vars.insert("time", r.due_at.format("%H:%M UTC").to_string());
+            vars.insert("document_id", r.source_document.clone().unwrap_or_default());
+        }
     }
     vars
 }
@@ -898,6 +918,62 @@ notify_title = "Morning brief — {{date}}"
             !rule
                 .trigger
                 .matches(&rule.name, &event_trigger(5, "flight"), now())
+        );
+    }
+
+    #[test]
+    fn reminder_due_rule_matches_reminder_triggers_and_renders_vars() {
+        let rule = RuleSet::parse_rule(
+            r#"
+name = "reminder.due"
+[trigger]
+kind = "reminder_due"
+[action]
+type = "notify"
+title = "Reminder: {{reminder_title}}"
+body = "{{date}} {{time}} {{reminder_notes}}"
+"#,
+        )
+        .unwrap();
+        assert_eq!(rule.trigger.kind, RuleTriggerKind::ReminderDue);
+        let due_at = DateTime::parse_from_rfc3339("2026-12-23T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let trigger = Trigger::new(
+            TriggerKind::Reminder,
+            "reminder.due:r1:1",
+            now(),
+            vec!["src:mimir".into(), "kind:reminder".into()],
+            TriggerPayload::ReminderDue(crate::trigger::ReminderDue {
+                reminder_id: "r1".into(),
+                title: "Check visa".into(),
+                due_at,
+                notes: Some("Bring passport".into()),
+                source: "tool".into(),
+                source_document: Some("mimir:email:1".into()),
+                snooze_count: 1,
+            }),
+        );
+        assert!(rule.trigger.matches(&rule.name, &trigger, now()));
+        assert!(
+            !rule
+                .trigger
+                .matches(&rule.name, &event_trigger(5, "flight"), now())
+        );
+
+        let vars = template_vars(&trigger, "reminder.due");
+        assert_eq!(vars["reminder_id"], "r1");
+        assert_eq!(vars["reminder_title"], "Check visa");
+        assert_eq!(vars["reminder_due"], "2026-12-23T09:00:00+00:00");
+        assert_eq!(vars["reminder_notes"], "Bring passport");
+        assert_eq!(vars["reminder_source"], "tool");
+        assert_eq!(vars["reminder_document"], "mimir:email:1");
+        assert_eq!(vars["title"], "Check visa");
+        assert_eq!(vars["date"], "Wednesday 23 December 2026");
+        assert_eq!(vars["time"], "09:00 UTC");
+        assert_eq!(
+            render_template("Reminder: {{reminder_title}}", &vars),
+            "Reminder: Check visa"
         );
     }
 

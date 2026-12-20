@@ -8,7 +8,8 @@ use std::time::Duration;
 use anyhow::Context;
 use mimir_agency::{
     AgencyEngine, Clock, Deliverer, Ledger, Notifier, RetentionPolicy, RuleSet, SystemClock,
-    SystemNotifier, Trigger, due_event_triggers, due_timer_triggers,
+    SystemNotifier, Trigger, TriggerPayload, due_event_triggers, due_reminder_triggers,
+    due_timer_triggers,
 };
 use mimir_memory::{HindsightMemory, Memory};
 use tokio::sync::{mpsc, watch};
@@ -237,11 +238,18 @@ async fn run_scheduler(
         let now = clock.now();
         if last_prune.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
             match engine.ledger().prune(now, RetentionPolicy::default()).await {
-                Ok(pruned) if pruned.triggers + pruned.webhook_events + pruned.decisions > 0 => {
+                Ok(pruned)
+                    if pruned.triggers
+                        + pruned.webhook_events
+                        + pruned.decisions
+                        + pruned.reminders
+                        > 0 =>
+                {
                     info!(
                         triggers = pruned.triggers,
                         webhook_events = pruned.webhook_events,
                         decisions = pruned.decisions,
+                        reminders = pruned.reminders,
                         "pruned old ledger history"
                     );
                 }
@@ -277,10 +285,10 @@ async fn run_scheduler(
             }
             Err(e) => warn!(error = %e, "scheduler tick failed"),
         }
-        // Timer rules are evaluated against the current rule set, so a reload
-        // picks up new or edited schedules on the next tick.
-        let timer_triggers =
-            due_timer_triggers(&engine.rules_snapshot(), now, clock.local_offset_secs());
+        // Timer rules and reminder triggers are evaluated against the current
+        // rule set, so a reload picks up new or edited rules on the next tick.
+        let rules = engine.rules_snapshot();
+        let timer_triggers = due_timer_triggers(&rules, now, clock.local_offset_secs());
         for trigger in timer_triggers {
             match engine.submit_trigger(&trigger).await {
                 Ok(true) => {
@@ -290,6 +298,35 @@ async fn run_scheduler(
                 Ok(false) => {}
                 Err(e) => warn!(error = %e, "failed to submit timer trigger"),
             }
+        }
+        match due_reminder_triggers(engine.ledger(), &rules, now).await {
+            Ok(triggers) => {
+                for trigger in triggers {
+                    let (reminder_id, due_at) = match &trigger.payload {
+                        TriggerPayload::ReminderDue(payload) => {
+                            (payload.reminder_id.clone(), payload.due_at)
+                        }
+                        _ => continue,
+                    };
+                    match engine.submit_trigger(&trigger).await {
+                        Ok(inserted) => {
+                            if let Err(e) = engine
+                                .ledger()
+                                .mark_reminder_fired(&reminder_id, due_at, now)
+                                .await
+                            {
+                                warn!(error = %e, reminder_id = %reminder_id, "failed to mark reminder fired");
+                            }
+                            if inserted {
+                                info!(dedupe_key = %trigger.dedupe_key, "scheduler emitted reminder trigger");
+                                let _ = trigger_tx.send(trigger);
+                            }
+                        }
+                        Err(e) => warn!(error = %e, "failed to submit reminder trigger"),
+                    }
+                }
+            }
+            Err(e) => warn!(error = %e, "failed to load due reminders"),
         }
         tokio::select! {
             _ = shutdown_rx.changed() => break,

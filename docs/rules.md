@@ -10,7 +10,7 @@ version = 1               # default 1; recorded in every decision
 cooldown = "12h"          # optional; e.g. "90m", "2h 30m"
 
 [trigger]
-kind = "event_upcoming"   # "event_upcoming", "memory_changed", or "timer"
+kind = "event_upcoming"   # "event_upcoming", "memory_changed", "timer", or "reminder_due"
 
 [evidence]                # optional
 recall_query = "What do I know about {{title}} and my travel preferences?"
@@ -88,6 +88,22 @@ tools = ["memory_recall", "get_current_time"]
 notify_title = "Morning brief — {{date}}"
 ```
 
+### `kind = "reminder_due"`
+
+Matches Mimir's internal reminders when they come due. Reminders live in the operational ledger (see `mimir reminders`), created by the CLI, by the agent through the typed `create_reminder` tool, or later by connectors. The scheduler emits a `reminder.due` trigger once per due time (deduped by `reminder.due:<reminder id>:<due_at unix seconds>`), marks the reminder fired, and only emits while at least one enabled `reminder_due` rule exists — so a due reminder is never consumed silently. Snoozing a reminder moves its due time and re-arms it for another firing.
+
+```toml
+name = "reminder.due"
+[trigger]
+kind = "reminder_due"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Reminder: {{reminder_title}}"
+body = "Reminder due {{reminder_due}} UTC.\n{{reminder_notes}}"
+```
+
 ## Evidence
 
 | Field | Meaning |
@@ -123,6 +139,7 @@ The deterministic score is `0.3 + 0.4*urgency + 0.2*evidence + 0.1*has_mental_mo
 - Event urgency: ≤2h → 1.0, ≤6h → 0.8, ≤24h → 0.5, ≤72h → 0.2, otherwise 0.1.
 - Memory-change urgency: 0.3.
 - Timer urgency: 0.5 (the slot is due by design).
+- Reminder urgency: 1.0 (an internal reminder is due now).
 - Evidence: `min(1, evidence_count / 5)`.
 
 Policy order: cooldown → mode → `min_score` → quiet hours.
@@ -139,7 +156,7 @@ Ignored and skipped decisions are still audited in `mimir decisions`, including 
 
 ### `type = "agent_run"`
 
-Runs the bounded harness with the rendered `goal`, the gathered evidence, context packs and mental model as context, and only the tools named in `tools` (empty = the default tool set). The default tool set is `memory_recall`, `memory_remember`, `get_current_time`, `get_weather`, and `calendar_search` (a typed Rust tool over Mimir's calendar ledger: `from`/`to` RFC 3339, optional `query`, `limit`). `memory_reflect` (slow) and `memory_forget` (deletes a document by id, refusing feedback documents) are available but opt-in (name them in `tools`); `memory_recall` uses the fast low-budget retrieval unless the rule sets `evidence.budget`.
+Runs the bounded harness with the rendered `goal`, the gathered evidence, context packs and mental model as context, and only the tools named in `tools` (empty = the default tool set). The default tool set is `memory_recall`, `memory_remember`, `get_current_time`, `get_weather`, `calendar_search` (a typed Rust tool over Mimir's calendar ledger: `from`/`to` RFC 3339, optional `query`, `limit`), and `create_reminder` (schedules an internal reminder from a `title` plus either `due_at` RFC 3339 or `in` duration such as `3d`, optional `notes` and `source_document`). `memory_reflect` (slow) and `memory_forget` (deletes a document by id, refusing feedback documents) are available but opt-in (name them in `tools`); `memory_recall` uses the fast low-budget retrieval unless the rule sets `evidence.budget`.
 
 - `max_turns` overrides the harness round budget.
 - `max_seconds` overrides the wall-clock budget.
@@ -199,7 +216,7 @@ Creates an event in your CalDAV calendar via `PUT` (`If-None-Match: *`, so a new
 |---|---|
 | `title` | Event title template (default: the draft title). |
 | `start` | Explicit start as an RFC 3339 template, e.g. `{{starts_at}}` or `{{scheduled_for}}`. |
-| `offset` | Signed offset from the trigger's anchor instant (an event's start time, a timer's slot, else now), e.g. `-24h`. Set either `start` or `offset`, not both. |
+| `offset` | Signed offset from the trigger's anchor instant (an event's start time, a timer's slot, a reminder's due time, else now), e.g. `-24h`. Set either `start` or `offset`, not both. |
 | `duration` | Event length (default `30m`). |
 | `description` | Description template (default: the draft body). |
 
@@ -221,6 +238,8 @@ For `event_upcoming`: `title`, `date` (e.g. `Sunday 20 December 2026`), `time` (
 For `memory_changed`: `event`, `document_id`, `summary`, `trigger_id`, `rule_name`, `dedupe_key`.
 
 For `timer`: `scheduled_for` (RFC 3339 with local offset), `date` (local, e.g. `Monday 21 December 2026`), `time` (local `HH:MM`), `schedule` (the rule's schedule expression), `rule` (the rule name), `trigger_id`, `rule_name`, `dedupe_key`.
+
+For `reminder_due`: `reminder_id`, `reminder_title`, `reminder_due` (RFC 3339 UTC), `reminder_notes`, `reminder_source` (e.g. `cli`, `tool`, `email`), `reminder_document` (the Hindsight document the reminder came from, if any), plus the aliases `title`, `date`, `time` (`HH:MM UTC`), and `document_id`, along with `trigger_id`, `rule_name`, `dedupe_key`.
 
 ## Testing a rule
 
@@ -254,6 +273,22 @@ type = "notify"
 title = "Stretch break"
 body = "You scheduled a reminder for {{time}}."
 ```
+
+## Minimal reminder delivery
+
+```toml
+name = "reminder.due"
+[trigger]
+kind = "reminder_due"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Reminder: {{reminder_title}}"
+body = "{{reminder_notes}}"
+```
+
+Create a reminder with `mimir reminders add "Check visa" --in 3d`; the scheduler delivers it through this rule when it comes due. `examples/rules/reminder_due.toml` is the ready-to-copy version.
 
 ## Minimal memory watcher
 

@@ -1,0 +1,17 @@
+# Deliver Mimir's internal reminders when they come due.
+# Add reminders with `mimir reminders add "…" --in 3d` or let the agent set
+# them with the create_reminder tool.
+name = "reminder.due"
+description = "Notify when an internal reminder is due"
+version = 1
+
+[trigger]
+kind = "reminder_due"
+
+[policy]
+mode = "autonomous"
+
+[action]
+type = "notify"
+title = "Reminder: {{reminder_title}}"
+body = "Reminder due {{reminder_due}} UTC.\n{{reminder_notes}}"

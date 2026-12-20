@@ -13,6 +13,8 @@ pub enum TriggerKind {
     Connector,
     /// A memory change reported by Hindsight (out-of-band writes included).
     Memory,
+    /// An internal reminder came due.
+    Reminder,
 }
 
 impl TriggerKind {
@@ -22,6 +24,7 @@ impl TriggerKind {
             Self::Timer => "timer",
             Self::Connector => "connector",
             Self::Memory => "memory",
+            Self::Reminder => "reminder",
         }
     }
 }
@@ -36,6 +39,30 @@ pub enum TriggerPayload {
     MemoryChanged(MemoryChanged),
     /// A timer rule's schedule is due.
     Timer(TimerFired),
+    /// An internal reminder came due.
+    ReminderDue(ReminderDue),
+}
+
+/// Typed payload for an internal reminder coming due.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReminderDue {
+    /// The reminder's id.
+    pub reminder_id: String,
+    /// Reminder title.
+    pub title: String,
+    /// When the reminder was due (UTC).
+    pub due_at: DateTime<Utc>,
+    /// Optional notes attached to the reminder.
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// Provenance label (`cli`, `tool`, `rule:<name>`, …).
+    pub source: String,
+    /// Hindsight document the reminder came from, if any.
+    #[serde(default)]
+    pub source_document: Option<String>,
+    /// How many times the user has snoozed it.
+    #[serde(default)]
+    pub snooze_count: u32,
 }
 
 /// Typed payload for a scheduled (timer) trigger.
@@ -136,11 +163,13 @@ impl Trigger {
     }
 
     /// The instant this trigger is anchored to: an upcoming event's start, a
-    /// timer's scheduled slot, or `None` for memory changes.
+    /// timer's scheduled slot, a reminder's due time, or `None` for memory
+    /// changes.
     pub fn anchor(&self) -> Option<DateTime<Utc>> {
         match &self.payload {
             TriggerPayload::EventUpcoming(event) => Some(event.starts_at),
             TriggerPayload::Timer(timer) => Some(timer.scheduled_for.with_timezone(&Utc)),
+            TriggerPayload::ReminderDue(reminder) => Some(reminder.due_at),
             TriggerPayload::MemoryChanged(_) => None,
         }
     }
@@ -168,6 +197,9 @@ impl Trigger {
                 t.rule,
                 t.scheduled_for.to_rfc3339()
             ),
+            TriggerPayload::ReminderDue(r) => {
+                format!("reminder {} due {}", r.title, r.due_at.to_rfc3339())
+            }
         }
     }
 }

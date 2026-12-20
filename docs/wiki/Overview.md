@@ -9,11 +9,13 @@ Mimir is a small assistant that lives on your machine. It remembers through Hind
 - Every document it writes has a stable id, so re-importing your calendar doesn't create duplicates. Cancelled or server-deleted calendar events remove both their stored record and their memory document, and a rescheduled event triggers again at its new time.
 - Facts are plain prose about your life; internal details (ids, rule names) never go into the fact text, so the bank stays clean.
 
-**Acting** is Mimir's job. Three things wake it up:
+**Acting** is Mimir's job. Several things wake it up:
 
 1. The calendar scheduler noticing an event is coming up.
 2. A connector finishing an import.
 3. Hindsight telling Mimir that memory changed (via a webhook).
+4. A schedule you asked for coming round (a timer rule — e.g. a weekday morning brief).
+5. One of Mimir's own reminders coming due.
 
 Each wake-up is checked against your rules. A matching rule gathers evidence from memory (and optionally a precomputed preference profile), gets a deterministic score, and policy decides what happens next.
 
@@ -23,7 +25,7 @@ Each wake-up is checked against your rules. A matching rule gathers evidence fro
 mimir init
 ```
 
-This writes a config file and one example rule and prints both paths (on macOS the config is `~/Library/Application Support/mimir/config.toml`; on Linux `~/.config/mimir/config.toml`). Open the config and set your LLM (`base_url`, `api_key`, `model`); confirm the Hindsight URL and bank.
+This writes a config file and two example rules (`flight_prep.toml` and `reminder_due.toml`) and prints the paths (on macOS the config is `~/Library/Application Support/mimir/config.toml`; on Linux `~/.config/mimir/config.toml`). Open the config and set your LLM (`base_url`, `api_key`, `model`); confirm the Hindsight URL and bank.
 
 With Hindsight running:
 
@@ -55,7 +57,7 @@ When a flight starts within 24 hours, the example rule `flight.prep` wakes up:
 
 1. It recalls what memory knows about the flight and your travel preferences, and reads the `preferences` mental model if one exists.
 2. It scores the opportunity (closer flight → higher urgency, more evidence → higher score).
-3. Policy says **suggest**, so Mimir runs a short, bounded agent to draft a brief. The agent can search memory, check the weather at your destination, and look at the clock — nothing else.
+3. Policy says **managed**, so Mimir runs a short, bounded agent to draft a brief and queues it for your approval. The agent can search memory and your calendar, check the weather at your destination, and look at the clock — nothing else.
 4. The draft waits in your inbox:
 
 ```bash
@@ -78,12 +80,12 @@ mimir chat
 
 ## Writing your own rule
 
-Drop a `.toml` file into your rules directory and restart the daemon (or run `mimir reload`). A rule names when it fires (`event_upcoming`, `memory_changed`, or `timer`), what evidence to gather, how cautious to be (`suggest` asks you first, `notify` acts immediately, `ignore` mutes it), and what to do (a fixed notification or an agent run). See `docs/rules.md` for every field.
+Drop a `.toml` file into your rules directory and restart the daemon (or run `mimir reload`). A rule names when it fires (`event_upcoming`, `memory_changed`, `timer`, or `reminder_due`), what evidence and context to gather, how cautious to be (`managed` asks you first, `autonomous` acts immediately for safe outcomes, `prohibited` mutes it), and what to do (a fixed notification or an agent run). See `docs/rules.md` for every field.
 
 Two good habits:
 
 - Start with `mode = "managed"`. Promote to `autonomous` once you trust it — safe outcomes like notifications and email drafts then run without asking, while consequential deliveries (Home Assistant calls, calendar writes) still come to the inbox for approval unless you explicitly enable autonomous side effects.
-- Set a `cooldown` and, for `notify`, `quiet_hours` (e.g. `"22:00-07:00"`).
+- Set a `cooldown` and, for `autonomous` rules, `quiet_hours` (e.g. `"22:00-07:00"`).
 
 Before letting a new rule run against real triggers, preview it with `mimir rules test <rule-name>` (timer rules work immediately; other rules take `--trigger trigger.json`; add `--no-agent` to skip the LLM). More ready-to-copy rules are in `examples/rules/` in the repository.
 
@@ -110,6 +112,19 @@ notify_title = "Morning brief — {{date}}"
 
 Schedules accept `HH:MM`, `weekdays HH:MM`, `weekends HH:MM`, `mon,thu 18:30`, or `every 6h`. Wall-clock schedules only fire within ten minutes of the scheduled time, so a daemon started later in the day does not replay a missed morning brief; each slot fires once. After editing the rule, run `mimir reload` — no restart needed.
 
+## Reminders
+
+Mimir keeps its own reminders, so "remind me in three days" works without any external calendar or task app:
+
+```bash
+mimir reminders add "Tickets go on sale" --in 3d --notes "Check the venue presale"
+mimir reminders
+mimir reminders snooze REMINDER_ID 1d
+mimir reminders done REMINDER_ID
+```
+
+When a reminder is due, the scheduler wakes the daemon and the `reminder_due` rule decides what happens — the example rule `reminder.due` (written by `mimir init`, also in `examples/rules/reminder_due.toml`) sends a notification straight away. `mimir reminders cancel <id>` drops one you no longer need, and `mimir reminders list --all` shows closed ones. Reminders created this way record their source as `cli`; reminders the agent sets during a conversation or a rule run (through its `create_reminder` tool) record `tool` and can point back to the memory document they came from. A reminder that has fired stays visible in `mimir reminders` until you snooze or close it.
+
 ## Deliveries beyond notifications
 
 By default a rule's suggestion becomes a desktop notification when you approve it. A rule can instead declare a `[deliver]` target:
@@ -127,7 +142,7 @@ Because one bank is shared, Mimir is strict about what it writes: prose that rea
 ## Privacy and safety
 
 - Everything runs locally: the daemon listens on `127.0.0.1`, memory stays in your Hindsight instance, and the LLM is whichever OpenAI-compatible provider you configure.
-- Approvals exist for anything consequential: `suggest` rules never act until you say yes.
+- Approvals exist for anything consequential: `managed` rules never act until you say yes, and `autonomous` rules still ask before changing anything outside Mimir (a Home Assistant call or a calendar event) unless you explicitly opt in with `[actions] allow_autonomous_side_effects = true`.
 - If you expose the daemon beyond loopback (you shouldn't need to), set `daemon.webhook_secret`, register the same secret with Hindsight, and put your own network controls in front of the API.
 - On a headless machine, set `daemon.notifications = "log"` so notifications go to the daemon log instead of trying to show desktop alerts.
 

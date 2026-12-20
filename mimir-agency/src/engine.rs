@@ -1784,4 +1784,51 @@ start = "not-a-date"
         assert_eq!(decisions[0].outcome, "suggested");
         assert!(!decisions[0].evidence.is_empty());
     }
+
+    #[tokio::test]
+    async fn reminder_due_rule_notifies_with_rendered_reminder_vars() {
+        let rule = r#"
+name = "reminder.due"
+[trigger]
+kind = "reminder_due"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Reminder: {{reminder_title}}"
+body = "{{reminder_notes}} (source {{reminder_source}})"
+"#;
+        let fx = fixture(&[rule], FakeAgent::new("unused")).await;
+        let trigger = Trigger::new(
+            TriggerKind::Reminder,
+            "reminder.due:r1:1766232000",
+            now(),
+            vec!["src:mimir".into(), "kind:reminder".into()],
+            TriggerPayload::ReminderDue(crate::trigger::ReminderDue {
+                reminder_id: "r1".into(),
+                title: "Check visa".into(),
+                due_at: now(),
+                notes: Some("Bring passport".into()),
+                source: "tool".into(),
+                source_document: Some("mimir:email:1".into()),
+                snooze_count: 0,
+            }),
+        );
+        fx.engine.submit_trigger(&trigger).await.unwrap();
+        let records = fx.engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, "notified");
+        assert!(records[0].score >= 0.7);
+        assert_eq!(
+            fx.notifier.sent(),
+            vec![(
+                "Reminder: Check visa".to_string(),
+                "Bring passport (source tool)".to_string()
+            )]
+        );
+        assert!(
+            fx.agent.requests().is_empty(),
+            "a notify rule must not run the agent"
+        );
+    }
 }

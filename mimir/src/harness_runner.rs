@@ -14,7 +14,9 @@ use mimir_core::tools::ToolRegistry;
 use mimir_core::tools::builtins::default_registry;
 use mimir_memory::Memory;
 
-use crate::tools::{CalendarSearchTool, TOOL_CALENDAR_SEARCH};
+use crate::tools::{
+    CalendarSearchTool, CreateReminderTool, TOOL_CALENDAR_SEARCH, TOOL_CREATE_REMINDER,
+};
 
 /// Runs bounded agent harnesses for daemon-triggered rules.
 pub struct HarnessRunner {
@@ -34,7 +36,8 @@ impl HarnessRunner {
         let llm = LlmClient::new(&config.llm)
             .map_err(|e| AgencyError::Agent(format!("LLM client init failed: {e}")))?;
         let mut tools = default_registry(memory);
-        tools.register(Arc::new(CalendarSearchTool::new(ledger)));
+        tools.register(Arc::new(CalendarSearchTool::new(ledger.clone())));
+        tools.register(Arc::new(CreateReminderTool::new(ledger)));
         let harness_config = HarnessConfig {
             max_rounds: config.agent.max_rounds,
             max_seconds: config.agent.max_seconds,
@@ -59,6 +62,7 @@ impl AgentRunner for HarnessRunner {
         let tool_names = if request.tools.is_empty() {
             let mut names = default_tool_names();
             names.push(TOOL_CALENDAR_SEARCH.to_string());
+            names.push(TOOL_CREATE_REMINDER.to_string());
             names
         } else {
             request.tools.clone()
@@ -226,6 +230,10 @@ mod tests {
         assert!(
             body.contains("\"calendar_search\""),
             "calendar_search tool missing from request: {body}"
+        );
+        assert!(
+            body.contains("\"create_reminder\""),
+            "create_reminder tool missing from request: {body}"
         );
     }
 }

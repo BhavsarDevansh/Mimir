@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use mimir_agency::{
     AgencyEngine, Approval, CalendarDeletion, CalendarEvent, Clock, DecisionRecord, Deliverer,
-    Ledger, LogNotifier, NotifyOnly, Rule, RuleSet, SystemClock, TimerFired, Trigger, TriggerKind,
-    TriggerPayload,
+    Ledger, LogNotifier, NotifyOnly, Reminder, Rule, RuleSet, SystemClock, TimerFired, Trigger,
+    TriggerKind, TriggerPayload, parse_duration, reminder::validate_due_at,
 };
 use mimir_calendar::{CalDavAuth, CalDavClient, parse_icalendar};
 use mimir_core::config::{Config, example_config_toml_with_secret};
@@ -27,10 +27,14 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::calendar_import::events_from_ical;
-use crate::cli::{CalendarCommand, Cli, Commands, HooksCommand, MemoryCommand, RulesCommand};
+use crate::cli::{
+    CalendarCommand, Cli, Commands, HooksCommand, MemoryCommand, RemindersCommand, RulesCommand,
+};
 use crate::client::DaemonClient;
 use crate::harness_runner::HarnessRunner;
-use crate::tools::{CalendarSearchTool, TOOL_CALENDAR_SEARCH};
+use crate::tools::{
+    CalendarSearchTool, CreateReminderTool, TOOL_CALENDAR_SEARCH, TOOL_CREATE_REMINDER,
+};
 
 /// The Hindsight webhook events Mimir subscribes to when registering.
 pub const DEFAULT_WEBHOOK_EVENTS: [&str; 3] = [
@@ -69,6 +73,26 @@ tools = ["memory_recall", "get_weather", "get_current_time"]
 max_turns = 5
 max_seconds = 90
 notify_title = "Upcoming flight: {{title}}"
+"#;
+
+/// The example reminder rule written by `mimir init`.
+pub const EXAMPLE_REMINDER_RULE: &str = r#"# Example rule: deliver Mimir's internal reminders when they come due.
+# Add reminders with `mimir reminders add "…" --in 3d` or let the agent set
+# them with the create_reminder tool.
+name = "reminder.due"
+description = "Notify when an internal reminder is due"
+version = 1
+
+[trigger]
+kind = "reminder_due"
+
+[policy]
+mode = "autonomous"
+
+[action]
+type = "notify"
+title = "Reminder: {{reminder_title}}"
+body = "Reminder due {{reminder_due}} UTC.\n{{reminder_notes}}"
 "#;
 
 /// Resolve the config path: explicit `--config`, else `MIMIR_CONFIG`, else
@@ -122,9 +146,11 @@ async fn build_harness(
     let ledger = Ledger::open(&config.ledger_path())
         .await
         .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
-    full.register(Arc::new(CalendarSearchTool::new(ledger)));
+    full.register(Arc::new(CalendarSearchTool::new(ledger.clone())));
+    full.register(Arc::new(CreateReminderTool::new(ledger)));
     let mut names = default_tool_names();
     names.push(TOOL_CALENDAR_SEARCH.to_string());
+    names.push(TOOL_CREATE_REMINDER.to_string());
     let tools = Arc::new(full.subset(&names));
     let harness = Harness::new(
         llm,
@@ -210,6 +236,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Commands::Rules { command } => cmd_rules(config_arg.as_ref(), command).await,
         Commands::Memory { command } => cmd_memory(config_arg.as_ref(), command).await,
         Commands::Calendar { command } => cmd_calendar(config_arg.as_ref(), command).await,
+        Commands::Reminders { command } => cmd_reminders(config_arg.as_ref(), command).await,
         Commands::Hooks { command } => cmd_hooks(config_arg.as_ref(), command).await,
         Commands::Reload { json } => cmd_reload(config_arg.as_ref(), json).await,
         Commands::Doctor { json } => cmd_doctor(config_arg.as_ref(), json).await,
@@ -259,10 +286,15 @@ async fn cmd_init(config_arg: Option<&PathBuf>) -> Result<()> {
         })
         .unwrap_or(false);
     if !has_rules {
-        let rule_path = rules_dir.join("flight_prep.toml");
-        std::fs::write(&rule_path, EXAMPLE_FLIGHT_RULE)
-            .with_context(|| format!("writing {}", rule_path.display()))?;
-        println!("Wrote example rule {}", rule_path.display());
+        for (file, contents) in [
+            ("flight_prep.toml", EXAMPLE_FLIGHT_RULE),
+            ("reminder_due.toml", EXAMPLE_REMINDER_RULE),
+        ] {
+            let rule_path = rules_dir.join(file);
+            std::fs::write(&rule_path, contents)
+                .with_context(|| format!("writing {}", rule_path.display()))?;
+            println!("Wrote example rule {}", rule_path.display());
+        }
     }
     println!("Data directory: {}", config.data_dir().display());
     println!(
@@ -614,6 +646,7 @@ fn rule_trigger_summary(rule: &Rule) -> String {
             Some(schedule) => format!("timer schedule={schedule}"),
             None => "timer".to_string(),
         },
+        RuleTriggerKind::ReminderDue => "reminder_due".to_string(),
     }
 }
 
@@ -883,6 +916,170 @@ async fn cmd_memory(config_arg: Option<&PathBuf>, command: MemoryCommand) -> Res
             Ok(())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// reminders
+// ---------------------------------------------------------------------------
+
+fn parse_positive_duration(raw: &str, flag: &str) -> Result<chrono::TimeDelta> {
+    let duration = parse_duration(raw).map_err(|e| anyhow::anyhow!("invalid {flag}: {e}"))?;
+    if duration.is_zero() {
+        bail!("{flag} must be a positive duration");
+    }
+    chrono::TimeDelta::from_std(duration).map_err(|e| anyhow::anyhow!("invalid {flag}: {e}"))
+}
+
+async fn cmd_reminders(
+    config_arg: Option<&PathBuf>,
+    command: Option<RemindersCommand>,
+) -> Result<()> {
+    let (config, _) = load_config(config_arg)?;
+    let ledger = Ledger::open(&config.ledger_path())
+        .await
+        .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
+    match command.unwrap_or(RemindersCommand::List {
+        all: false,
+        limit: 50,
+        json: false,
+    }) {
+        RemindersCommand::List { all, limit, json } => {
+            let reminders = ledger.reminders(all, limit).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reminders)?);
+                return Ok(());
+            }
+            if reminders.is_empty() {
+                println!("No reminders.");
+                return Ok(());
+            }
+            for reminder in &reminders {
+                println!(
+                    "[{}] {}  {}  {}  (source: {})",
+                    reminder.status.as_str(),
+                    fmt_time(reminder.due_at),
+                    reminder.id,
+                    reminder.title,
+                    reminder.source
+                );
+                if let Some(notes) = &reminder.notes {
+                    println!("    {notes}");
+                }
+            }
+            Ok(())
+        }
+        RemindersCommand::Add {
+            title,
+            in_duration,
+            at,
+            notes,
+            source_document,
+            json,
+        } => {
+            let now = Utc::now();
+            let due_at = match (in_duration, at) {
+                (Some(raw), None) => now
+                    .checked_add_signed(parse_positive_duration(&raw, "--in")?)
+                    .ok_or_else(|| anyhow::anyhow!("--in is too large"))?,
+                (None, Some(raw)) => DateTime::parse_from_rfc3339(raw.trim())
+                    .map(|value| value.with_timezone(&Utc))
+                    .map_err(|e| anyhow::anyhow!("invalid --at: {e}"))?,
+                (None, None) => bail!("provide --in <duration> or --at <RFC 3339 time>"),
+                (Some(_), Some(_)) => bail!("provide either --in or --at, not both"),
+            };
+            let reminder = Reminder::new(
+                &title,
+                due_at,
+                "cli",
+                notes.as_deref(),
+                source_document.as_deref(),
+                now,
+            )?;
+            ledger.create_reminder(&reminder).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reminder)?);
+            } else {
+                println!(
+                    "Reminder {}: {} due {} (source: cli).",
+                    reminder.id,
+                    reminder.title,
+                    fmt_time(reminder.due_at)
+                );
+            }
+            Ok(())
+        }
+        RemindersCommand::Done { id, json } => close_reminder(&ledger, &id, true, json).await,
+        RemindersCommand::Cancel { id, json } => close_reminder(&ledger, &id, false, json).await,
+        RemindersCommand::Snooze { id, duration, json } => {
+            let now = Utc::now();
+            let delta = parse_positive_duration(&duration, "duration")?;
+            let existing = ledger
+                .reminder(&id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no reminder with id {id}"))?;
+            if !existing.is_open() {
+                bail!("reminder {id} is already {}", existing.status.as_str());
+            }
+            let base = if existing.due_at > now {
+                existing.due_at
+            } else {
+                now
+            };
+            let until = base
+                .checked_add_signed(delta)
+                .ok_or_else(|| anyhow::anyhow!("snooze time overflows the calendar"))?;
+            validate_due_at(until, now)?;
+            if !ledger.snooze_reminder(&id, until, now).await? {
+                bail!("reminder {id} changed state; try again");
+            }
+            let updated = ledger
+                .reminder(&id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("reminder {id} disappeared"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            } else {
+                println!(
+                    "Snoozed {}: {} until {}.",
+                    updated.id,
+                    updated.title,
+                    fmt_time(updated.due_at)
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn close_reminder(ledger: &Ledger, id: &str, done: bool, json: bool) -> Result<()> {
+    let now = Utc::now();
+    let existing = ledger
+        .reminder(id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no reminder with id {id}"))?;
+    if !existing.is_open() {
+        bail!("reminder {id} is already {}", existing.status.as_str());
+    }
+    let changed = if done {
+        ledger.complete_reminder(id, now).await?
+    } else {
+        ledger.cancel_reminder(id, now).await?
+    };
+    if !changed {
+        bail!("reminder {id} changed state; try again");
+    }
+    let status = if done { "done" } else { "cancelled" };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "id": id, "status": status }))?
+        );
+    } else if done {
+        println!("Done: {} ({id}).", existing.title);
+    } else {
+        println!("Cancelled: {} ({id}).", existing.title);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

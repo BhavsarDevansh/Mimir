@@ -34,6 +34,7 @@ pub mod event;
 pub mod feedback;
 pub mod ledger;
 pub mod policy;
+pub mod reminder;
 pub mod rule;
 pub mod schedule;
 pub mod scheduler;
@@ -54,8 +55,14 @@ pub use event::{
 };
 pub use ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger, Pruned, RetentionPolicy};
 pub use policy::{PolicyDecision, QuietHours};
-pub use rule::{ContextSource, Rule, RuleDeliver, RuleSet};
+pub use reminder::{Reminder, ReminderStatus};
+pub use rule::{ContextSource, Rule, RuleDeliver, RuleSet, parse_duration};
 pub use schedule::Schedule;
-pub use scheduler::{due_event_triggers, due_timer_triggers, upcoming_event_trigger};
+pub use scheduler::{
+    due_event_triggers, due_reminder_triggers, due_timer_triggers, reminder_due_trigger,
+    upcoming_event_trigger,
+};
 pub use scoring::Score;
-pub use trigger::{EventUpcoming, MemoryChanged, TimerFired, Trigger, TriggerKind, TriggerPayload};
+pub use trigger::{
+    EventUpcoming, MemoryChanged, ReminderDue, TimerFired, Trigger, TriggerKind, TriggerPayload,
+};

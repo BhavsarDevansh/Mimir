@@ -9,29 +9,29 @@ Named after the Norse god Mimir, the keeper of wisdom whose severed head preserv
 Mimir is being rebuilt around a simple division of labour:
 
 - **Hindsight is memory.** One personal memory bank holds everything Mimir and the other local agents know about the user: facts, observations, mental models, and documents. Mimir reads it, writes to it, updates and forgets documents as it runs, and never re-implements a knowledge store.
-- **Mimir is agency.** It ingests structured signals (calendar today, scheduled timer rules), subscribes to memory changes, decides whether something deserves attention with deterministic rules and scoring, and acts: a desktop notification, an email draft, a Home Assistant call, a calendar event, a queued suggestion for approval, or a bounded agent run that gathers evidence and writes a brief.
+- **Mimir is agency.** It ingests structured signals (calendar today, scheduled timer rules, its own internal reminders), subscribes to memory changes, decides whether something deserves attention with deterministic rules and scoring, and acts: a desktop notification, an email draft, a Home Assistant call, a calendar event, a queued suggestion for approval, or a bounded agent run that gathers evidence and writes a brief.
 
 The loop:
 
 ```text
 connectors ──▶ deterministic parse ──┬─▶ Hindsight retain (stable document id + tags)
-                                     └─▶ typed operational record (calendar event)
+                                     └─▶ typed operational records (events, reminders)
                                                 │
-   scheduler ──── event.upcoming / timer ───────┤
-   Hindsight webhooks ── memory.changed ────────┤ triggers (deduped)
-                                                ▼
-                                            rule match
-                                                │
-                     evidence: recall + preference mental model
-                                                │
-                              deterministic score ─▶ policy
-                                                │
-                    ┌───────────────┬───────────┴───────────┐
-                  ignore        suggest (inbox)          notify (auto)
-                                                │
-                                       approve / reject
-                                                │
-                          outcome retained as feedback ─▶ consolidation ─▶ preferences
+   scheduler ── event.upcoming / timer / reminder.due ─┐
+   Hindsight webhooks ── memory.changed ───────────────┤ triggers (deduped)
+                                                        ▼
+                                                    rule match
+                                                        │
+                     evidence: recall + preference mental model + context packs
+                                                        │
+                                      deterministic score ─▶ policy
+                                                        │
+                    ┌──────────────────┬────────────────┴───────────────┐
+               prohibited          managed (inbox)             autonomous (safe outcomes)
+                                                        │
+                                               approve / reject
+                                                        │
+                                  outcome retained as feedback ─▶ consolidation ─▶ preferences
 ```
 
 The reactive side — `mimir run "…"` and `mimir chat` — runs the same bounded agent harness with memory tools over the same bank.
@@ -41,7 +41,6 @@ The reactive side — `mimir run "…"` and `mimir chat` — runs the same bound
 The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The full direction lives in `docs/roadmap.md`; current next steps:
 
 - **Memory curation** — structured remember/update/forget proposals from runs with provenance, plus superseding and forgetting policies alongside Hindsight's own extraction and consolidation.
-- **Internal reminders and tasks** — Mimir's own ledger-backed scheduler (`reminder.due` triggers, snooze, `mimir reminders`, typed `create_reminder`).
 - **Email sense** — IMAP ingestion, an `email_received` trigger, and a typed `email_search` tool for deep dives (e.g. checking whether a visa was obtained).
 - **Learning loop** — per-rule acceptance/rejection history driving auditable cooldown/autonomy adjustments, with Hindsight feedback for preferences.
 - **Delivery outbox and retry** — persisted attempts and backoff for email, Home Assistant and CalDAV deliveries.
@@ -52,7 +51,7 @@ The goal is a local daemon and CLI that remembers and acts — Hindsight owns me
 | Crate | Role |
 |---|---|
 | `mimir` | The binary: CLI and daemon (HTTP API on loopback, webhook receiver, scheduler, worker). |
-| `mimir-core` | Config, OpenAI-compatible LLM client, bounded agent harness, tool registry (`memory_recall`, `memory_reflect`, `memory_remember`, `get_current_time`, `get_weather`). |
+| `mimir-core` | Config, OpenAI-compatible LLM client, bounded agent harness, tool registry (`memory_recall`, `memory_reflect`, `memory_remember`, `memory_forget`, `get_current_time`, `get_weather`); the binary adds ledger-backed `calendar_search` and `create_reminder`. |
 | `mimir-memory` | The `Memory` trait, the Hindsight REST adapter, an in-memory fake, and the document-id / tag conventions. |
 | `mimir-agency` | Triggers, TOML rules, scoring, policy, the SQLite operational ledger, the action/agent/notifier boundaries, the engine, scheduler and webhook verification. |
 | `mimir-calendar` | iCalendar `VEVENT` parsing and a small CalDAV transport client. |
@@ -68,7 +67,7 @@ cargo build --release
 ./target/release/mimir init
 ```
 
-`mimir init` writes the config file and the example flight-preparation rule, and prints both paths. On macOS the config is `~/Library/Application Support/mimir/config.toml` with rules in `~/Library/Application Support/mimir/rules/`; on Linux they are `~/.config/mimir/config.toml` and `~/.config/mimir/rules/`. Edit the config: set the `[llm]` section (`base_url`, `api_key`, `model`) for your provider and confirm the `[memory]` section points at your Hindsight URL and bank.
+`mimir init` writes the config file and two example rules (flight preparation and reminder delivery), and prints their paths. On macOS the config is `~/Library/Application Support/mimir/config.toml` with rules in `~/Library/Application Support/mimir/rules/`; on Linux they are `~/.config/mimir/config.toml` and `~/.config/mimir/rules/`. Edit the config: set the `[llm]` section (`base_url`, `api_key`, `model`) for your provider and confirm the `[memory]` section points at your Hindsight URL and bank.
 
 The examples below assume `mimir` is on your `PATH`; otherwise prefix each command with `./target/release/`.
 
@@ -106,6 +105,13 @@ mimir decisions
 mimir hooks register
 ```
 
+To be reminded about something later, add an internal reminder — the example `reminder.due` rule delivers it when it comes due:
+
+```bash
+mimir reminders add "Check travel insurance" --in 3d
+mimir reminders
+```
+
 The same memory and tools are available on demand from the harness:
 
 ```bash
@@ -119,7 +125,7 @@ Stop the daemon when you are done:
 mimir stop
 ```
 
-`mimir init` writes the example flight-preparation rule to the rules directory; see `docs/rules.md` for the rule language and `examples/rules/` for ready-to-copy rules (morning brief, calendar check-in reminder, weekly email draft, travel memory watcher). Preview any rule against a trigger without side effects: `mimir rules test <name> [--trigger file.json] [--no-agent]`.
+`mimir init` writes two example rules (flight preparation and reminder delivery) to the rules directory; see `docs/rules.md` for the rule language and `examples/rules/` for ready-to-copy rules (morning brief, reminder delivery, calendar check-in reminder, weekly email draft, travel memory watcher). Preview any rule against a trigger without side effects: `mimir rules test <name> [--trigger file.json] [--no-agent]`.
 
 ## Configuration
 

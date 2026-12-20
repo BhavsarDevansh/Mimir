@@ -97,6 +97,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: CalendarCommand,
     },
+    /// Manage Mimir's internal reminders.
+    Reminders {
+        /// The reminders action (default: list open reminders).
+        #[command(subcommand)]
+        command: Option<RemindersCommand>,
+    },
     /// Manage Hindsight webhooks for memory-change triggers.
     Hooks {
         /// The hooks action.
@@ -254,6 +260,70 @@ pub enum MemoryCommand {
     Forget {
         /// The document id, e.g. mimir:calendar:default:uid-1.
         document_id: String,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `mimir reminders` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum RemindersCommand {
+    /// List open reminders (pending or fired), soonest first.
+    List {
+        /// Include done and cancelled reminders instead.
+        #[arg(long)]
+        all: bool,
+        /// Maximum reminders to show.
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a reminder due after a duration, or at an RFC 3339 time.
+    Add {
+        /// What to remind you about.
+        title: String,
+        /// Delay from now, e.g. `3d`, `6h`, `2h 30m`.
+        #[arg(long = "in", conflicts_with = "at")]
+        in_duration: Option<String>,
+        /// Absolute due time in RFC 3339 (UTC or with offset).
+        #[arg(long)]
+        at: Option<String>,
+        /// Optional extra details.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Optional Hindsight document id this reminder came from.
+        #[arg(long)]
+        source_document: Option<String>,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark a reminder done.
+    Done {
+        /// The reminder id from `mimir reminders`.
+        id: String,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a reminder.
+    Cancel {
+        /// The reminder id from `mimir reminders`.
+        id: String,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Postpone a reminder by a duration from its due time (or from now if
+    /// it is already overdue).
+    Snooze {
+        /// The reminder id from `mimir reminders`.
+        id: String,
+        /// How long to postpone, e.g. `1h`, `1d`.
+        duration: String,
         /// Print raw JSON.
         #[arg(long)]
         json: bool,

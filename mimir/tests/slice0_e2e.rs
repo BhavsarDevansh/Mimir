@@ -220,7 +220,7 @@ async fn flow(config: &Path, ics: &Path, server: &MockServer) -> anyhow::Result<
     let out = run_mimir(config, &["status", "--json"]).await;
     let status = json_output(&out).await;
     assert_eq!(status["status"], "ok");
-    assert_eq!(status["rules"], 1);
+    assert_eq!(status["rules"], 2);
 
     // 5. import the calendar file (retains the document and stores the event).
     let out = run_mimir(config, &["calendar", "import", ics.to_str().unwrap()]).await;
@@ -1060,6 +1060,7 @@ async fn init_writes_a_webhook_secret_into_the_new_config() {
         .expect("webhook_secret should be written by init");
     assert!(secret.len() >= 32, "secret too short: {secret}");
     assert!(rules_dir.join("flight_prep.toml").exists());
+    assert!(rules_dir.join("reminder_due.toml").exists());
     assert!(data_dir.exists());
 }
 
@@ -1067,7 +1068,7 @@ async fn init_writes_a_webhook_secret_into_the_new_config() {
 fn example_rules_parse() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/rules");
     let set = mimir_agency::RuleSet::from_dir(&dir).expect("example rules should load");
-    assert_eq!(set.len(), 5);
+    assert_eq!(set.len(), 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1204,11 +1205,156 @@ body = "{{summary}}"
     let out = run_mimir(&config, &["reload", "--json"]).await;
     assert!(out.status.success(), "reload failed: {}", stderr(&out));
     let body = json_output(&out).await;
-    assert_eq!(body["rules"], 2);
+    assert_eq!(body["rules"], 3);
 
     let out = run_mimir(&config, &["status", "--json"]).await;
     let status = json_output(&out).await;
-    assert_eq!(status["rules"], 2);
+    assert_eq!(status["rules"], 3);
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reminders_cli_schedules_and_fires_through_the_daemon() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    std::fs::write(
+        rules_dir.join("reminder_due.toml"),
+        r#"
+name = "reminder.due"
+[trigger]
+kind = "reminder_due"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Reminder: {{reminder_title}}"
+body = "Reminder due {{reminder_due}} UTC. {{reminder_notes}}"
+"#,
+    )
+    .unwrap();
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+
+    // Add a reminder that is already due (inside the creation grace window) so
+    // the next scheduler tick emits reminder.due.
+    let due = (Utc::now() - ChronoDuration::minutes(1)).to_rfc3339();
+    let out = run_mimir(
+        &config,
+        &[
+            "reminders",
+            "add",
+            "Check visa",
+            "--at",
+            &due,
+            "--notes",
+            "Bring passport",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "reminders add failed: {}",
+        stderr(&out)
+    );
+    let reminder = json_output(&out).await;
+    let id = reminder["id"].as_str().expect("reminder id").to_string();
+    assert_eq!(reminder["status"], "pending");
+    assert_eq!(reminder["source"], "cli");
+    assert_eq!(reminder["notes"], "Bring passport");
+
+    let mut fired = false;
+    for _ in 0..60 {
+        let out = run_mimir(&config, &["decisions", "--json"]).await;
+        if out.status.success() {
+            let decisions = json_output(&out).await;
+            if decisions.as_array().is_some_and(|items| {
+                items.iter().any(|d| {
+                    d["rule_name"] == "reminder.due"
+                        && d["outcome"] == "notified"
+                        && d["reason"]
+                            .as_str()
+                            .is_some_and(|reason| reason.contains("Reminder: Check visa"))
+                })
+            }) {
+                fired = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(fired, "due reminder should fire through the daemon");
+
+    // The reminder is marked fired after its trigger was emitted.
+    let out = run_mimir(&config, &["reminders", "list", "--json"]).await;
+    assert!(
+        out.status.success(),
+        "reminders list failed: {}",
+        stderr(&out)
+    );
+    let open = json_output(&out).await;
+    assert_eq!(open.as_array().unwrap().len(), 1);
+    assert_eq!(open[0]["id"], id.as_str());
+    assert_eq!(open[0]["status"], "fired");
+
+    // Another tick does not fire the same due time again.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let out = run_mimir(&config, &["decisions", "--json"]).await;
+    let decisions = json_output(&out).await;
+    let count = decisions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["rule_name"] == "reminder.due")
+        .count();
+    assert_eq!(count, 1, "one decision per reminder due time: {decisions}");
+
+    // Snoozing re-arms it at a future due time and counts the snooze.
+    let out = run_mimir(&config, &["reminders", "snooze", &id, "10m", "--json"]).await;
+    assert!(
+        out.status.success(),
+        "reminders snooze failed: {}",
+        stderr(&out)
+    );
+    let snoozed = json_output(&out).await;
+    assert_eq!(snoozed["status"], "pending");
+    assert_eq!(snoozed["snooze_count"], 1);
+    let new_due = chrono::DateTime::parse_from_rfc3339(snoozed["due_at"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(new_due > Utc::now() + ChronoDuration::minutes(8));
+
+    let out = run_mimir(&config, &["reminders", "done", &id, "--json"]).await;
+    assert!(
+        out.status.success(),
+        "reminders done failed: {}",
+        stderr(&out)
+    );
+    let closed = json_output(&out).await;
+    assert_eq!(closed["status"], "done");
+
+    // No open reminders remain, but --all still shows the closed one.
+    let out = run_mimir(&config, &["reminders", "list", "--json"]).await;
+    let open = json_output(&out).await;
+    assert!(open.as_array().unwrap().is_empty(), "{open}");
+    let out = run_mimir(&config, &["reminders", "list", "--all", "--json"]).await;
+    let all = json_output(&out).await;
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    assert_eq!(all[0]["status"], "done");
+
+    // Closing an already-closed reminder is a clear error.
+    let out = run_mimir(&config, &["reminders", "cancel", &id]).await;
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("already done"), "{}", stderr(&out));
 
     let stop = run_mimir(&config, &["stop"]).await;
     assert!(stop.status.success(), "stop failed: {}", stderr(&stop));

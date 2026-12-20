@@ -1,0 +1,409 @@
+//! Concrete delivery transports behind [`Deliverer`]: desktop notifications,
+//! email draft files, Home Assistant service calls, and CalDAV write-back.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use mimir_agency::{AgencyError, DeliverAction, Deliverer, Notifier};
+use mimir_calendar::{CalDavAuth, CalDavClient, format_vevent};
+use mimir_core::config::{CalendarActionConfig, Config};
+
+/// Dispatches each [`DeliverAction`] to its configured transport.
+pub struct SystemDeliverer {
+    notifier: Arc<dyn Notifier>,
+    config: Arc<Config>,
+}
+
+impl SystemDeliverer {
+    /// Build a deliverer from the notifier and configuration.
+    pub fn new(notifier: Arc<dyn Notifier>, config: Arc<Config>) -> Self {
+        Self { notifier, config }
+    }
+
+    fn drafts_dir(&self) -> PathBuf {
+        self.config
+            .actions
+            .drafts_dir
+            .clone()
+            .unwrap_or_else(|| self.config.data_dir().join("drafts"))
+    }
+
+    fn write_email_draft(
+        &self,
+        to: Option<&str>,
+        subject: &str,
+        body: &str,
+    ) -> Result<PathBuf, AgencyError> {
+        let dir = self.drafts_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            AgencyError::Delivery(format!("creating drafts dir {}: {e}", dir.display()))
+        })?;
+        let mut content = String::new();
+        if let Some(to) = to.map(header_value).filter(|value| !value.is_empty()) {
+            content.push_str(&format!("To: {to}\r\n"));
+        }
+        content.push_str(&format!("Subject: {}\r\n", header_value(subject)));
+        content.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
+        content.push_str(body);
+        if !body.ends_with('\n') {
+            content.push_str("\r\n");
+        }
+        let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let path = dir.join(format!(
+            "{stamp}-{}-{}.eml",
+            filename_slug(subject),
+            &id[..8]
+        ));
+        std::fs::write(&path, content)
+            .map_err(|e| AgencyError::Delivery(format!("writing {}: {e}", path.display())))?;
+        Ok(path)
+    }
+
+    async fn deliver_home_assistant(
+        &self,
+        service: &str,
+        data: &serde_json::Value,
+    ) -> Result<(), AgencyError> {
+        let cfg = &self.config.actions.home_assistant;
+        let base = cfg
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AgencyError::Delivery("actions.home_assistant.base_url is not configured".into())
+            })?;
+        let token = resolve_secret(
+            cfg.token.as_deref(),
+            cfg.token_env.as_deref(),
+            "actions.home_assistant.token",
+        )?;
+        let (domain, name) = service.split_once('.').ok_or_else(|| {
+            AgencyError::Delivery(format!("invalid home_assistant service `{service}`"))
+        })?;
+        let url = format!(
+            "{}/api/services/{}/{}",
+            base.trim_end_matches('/'),
+            domain,
+            name
+        );
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| AgencyError::Delivery(format!("HTTP client build failed: {e}")))?;
+        let resp = http
+            .post(&url)
+            .bearer_auth(token)
+            .json(data)
+            .send()
+            .await
+            .map_err(|e| AgencyError::Delivery(format!("home assistant request failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body: String = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect();
+            return Err(AgencyError::Delivery(format!(
+                "home assistant returned HTTP {status}: {body}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn deliver_calendar_event(
+        &self,
+        title: &str,
+        starts_at: DateTime<Utc>,
+        ends_at: DateTime<Utc>,
+        description: &str,
+    ) -> Result<(), AgencyError> {
+        let cfg = &self.config.actions.calendar;
+        let url = cfg
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AgencyError::Delivery("actions.calendar.url is not configured".into())
+            })?;
+        let auth = calendar_auth(cfg)?;
+        let client = CalDavClient::with_default_http(auth)
+            .map_err(|e| AgencyError::Delivery(format!("caldav client: {e}")))?;
+        let uid = format!("mimir-{}", uuid::Uuid::new_v4().simple());
+        let ical = format_vevent(&uid, title, starts_at, ends_at, Some(description));
+        let href = format!("{}/{uid}.ics", url.trim_end_matches('/'));
+        client
+            .put_event(&href, &ical, None)
+            .await
+            .map_err(|e| AgencyError::Delivery(format!("calendar write-back failed: {e}")))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Deliverer for SystemDeliverer {
+    async fn deliver(&self, action: &DeliverAction) -> Result<(), AgencyError> {
+        match action {
+            DeliverAction::Notify { title, body } => self.notifier.notify(title, body).await,
+            DeliverAction::EmailDraft { to, subject, body } => self
+                .write_email_draft(to.as_deref(), subject, body)
+                .map(|_| ()),
+            DeliverAction::HomeAssistant { service, data } => {
+                self.deliver_home_assistant(service, data).await
+            }
+            DeliverAction::CalendarEvent {
+                title,
+                starts_at,
+                ends_at,
+                description,
+            } => {
+                self.deliver_calendar_event(title, *starts_at, *ends_at, description)
+                    .await
+            }
+        }
+    }
+}
+
+/// Make a value safe for a single email header line (no CR/LF, capped).
+fn header_value(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+        .trim()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+fn filename_slug(subject: &str) -> String {
+    let mut slug = String::new();
+    for ch in subject.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "draft".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolve a secret from an environment variable (when named) or a literal.
+fn resolve_secret(
+    literal: Option<&str>,
+    env_name: Option<&str>,
+    what: &str,
+) -> Result<String, AgencyError> {
+    if let Some(name) = env_name.map(str::trim).filter(|name| !name.is_empty()) {
+        return match std::env::var(name) {
+            Ok(value) if !value.is_empty() => Ok(value),
+            Ok(_) => Err(AgencyError::Delivery(format!(
+                "{what}: environment variable {name} is empty"
+            ))),
+            Err(_) => Err(AgencyError::Delivery(format!(
+                "{what}: environment variable {name} is not set"
+            ))),
+        };
+    }
+    literal
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| AgencyError::Delivery(format!("{what} is not configured")))
+}
+
+fn calendar_auth(cfg: &CalendarActionConfig) -> Result<CalDavAuth, AgencyError> {
+    let token_env = cfg
+        .token_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let token = if let Some(name) = token_env {
+        Some(resolve_secret(None, Some(name), "actions.calendar.token")?)
+    } else {
+        cfg.token
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(token) = token {
+        return Ok(CalDavAuth::Bearer { token });
+    }
+    let Some(username) = cfg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    else {
+        return Err(AgencyError::Delivery(
+            "actions.calendar needs username+password or a token".into(),
+        ));
+    };
+    let password = resolve_secret(
+        cfg.password.as_deref(),
+        cfg.password_env.as_deref(),
+        "actions.calendar.password",
+    )?;
+    Ok(CalDavAuth::Basic {
+        username: username.to_string(),
+        password,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mimir_agency::RecordingNotifier;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, body_string_contains, header, method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn deliverer_with(config: Config) -> SystemDeliverer {
+        SystemDeliverer::new(Arc::new(RecordingNotifier::new()), Arc::new(config))
+    }
+
+    #[tokio::test]
+    async fn email_draft_writes_an_eml_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = Some(dir.path().join("data"));
+        let deliverer = deliverer_with(config);
+        deliverer
+            .deliver(&DeliverAction::EmailDraft {
+                to: Some("me@example.com".into()),
+                subject: "Check in\nfor flight".into(),
+                body: "Pack a raincoat.".into(),
+            })
+            .await
+            .unwrap();
+        let drafts = dir.path().join("data").join("drafts");
+        let entries: Vec<PathBuf> = std::fs::read_dir(&drafts)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let content = std::fs::read_to_string(&entries[0]).unwrap();
+        assert!(content.contains("To: me@example.com\r\n"), "{content}");
+        assert!(
+            content.contains("Subject: Check in for flight\r\n"),
+            "{content}"
+        );
+        assert!(content.ends_with("Pack a raincoat.\r\n"), "{content}");
+    }
+
+    #[tokio::test]
+    async fn home_assistant_posts_service_data_with_bearer_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/services/notify/phone"))
+            .and(header("authorization", "Bearer ha-token"))
+            .and(body_json(json!({"message": "hi"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = Config::default();
+        config.actions.home_assistant.base_url = Some(server.uri());
+        config.actions.home_assistant.token = Some("ha-token".into());
+        deliverer_with(config)
+            .deliver(&DeliverAction::HomeAssistant {
+                service: "notify.phone".into(),
+                data: json!({"message": "hi"}),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn calendar_delivery_puts_a_vevent() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"^/cal/mimir-[0-9a-f]+\.ics$"))
+            .and(header("authorization", "Bearer cal-token"))
+            .and(header("if-none-match", "*"))
+            .and(body_string_contains("BEGIN:VEVENT"))
+            .and(body_string_contains("SUMMARY:Check in: Flight NZ123"))
+            .and(body_string_contains("DTSTART:20261220T090000Z"))
+            .respond_with(ResponseTemplate::new(201).insert_header("etag", "\"e1\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = Config::default();
+        config.actions.calendar.url = Some(format!("{}/cal/", server.uri()));
+        config.actions.calendar.token = Some("cal-token".into());
+        let starts = DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        deliverer_with(config)
+            .deliver(&DeliverAction::CalendarEvent {
+                title: "Check in: Flight NZ123".into(),
+                starts_at: starts,
+                ends_at: starts + chrono::Duration::minutes(30),
+                description: "Bring passport".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn home_assistant_errors_surface_http_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/services/notify/phone"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+            .mount(&server)
+            .await;
+        let mut config = Config::default();
+        config.actions.home_assistant.base_url = Some(server.uri());
+        config.actions.home_assistant.token = Some("bad".into());
+        let err = deliverer_with(config)
+            .deliver(&DeliverAction::HomeAssistant {
+                service: "notify.phone".into(),
+                data: json!({}),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTP 401"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unconfigured_integrations_report_configuration_errors() {
+        let deliverer = deliverer_with(Config::default());
+        let err = deliverer
+            .deliver(&DeliverAction::HomeAssistant {
+                service: "notify.phone".into(),
+                data: json!({}),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("base_url"), "{err}");
+
+        let starts = DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let err = deliverer
+            .deliver(&DeliverAction::CalendarEvent {
+                title: "x".into(),
+                starts_at: starts,
+                ends_at: starts,
+                description: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("actions.calendar.url"), "{err}");
+    }
+}

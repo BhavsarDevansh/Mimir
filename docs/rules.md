@@ -133,9 +133,63 @@ title = "Flight soon: {{title}}"
 body = "Departs {{time}} from {{location}}."
 ```
 
+## Delivery targets
+
+By default the draft (title + body) becomes a desktop notification. An optional `[deliver]` table sends it somewhere else instead. The delivery target applies to both `suggest` (executed when you approve) and `notify` (executed immediately); `mimir inbox` shows each suggestion's `deliver=` kind.
+
+```toml
+[deliver]
+type = "email_draft"          # or "notify" (default), "home_assistant", "calendar_event"
+```
+
+### `type = "email_draft"`
+
+Writes an `.eml` draft file to the drafts directory (`[actions] drafts_dir`, default `<data_dir>/drafts`) when approved/delivered. Nothing is sent; the draft is ready to open in your mail client. The draft title becomes the `Subject` and the body becomes the message body.
+
+| Field | Meaning |
+|---|---|
+| `to` | Optional recipient, written as the `To` header. |
+
+### `type = "home_assistant"`
+
+Calls a Home Assistant REST service (`POST {base_url}/api/services/{domain}/{service}`) with a bearer token. Configure `[actions.home_assistant]` (`base_url`, and `token_env` or `token`) in the config.
+
+| Field | Meaning |
+|---|---|
+| `service` | Required. `domain.service`, e.g. `notify.mobile_app_phone` or `light.turn_on`. |
+| `data` | Optional table sent as the JSON service data. Every string value renders templates; `{{draft_title}}` and `{{draft_body}}` are the rendered draft, alongside the trigger variables (`{{title}}`, `{{date}}`, …). |
+
+```toml
+[deliver]
+type = "home_assistant"
+service = "notify.mobile_app_phone"
+data = { title = "{{draft_title}}", message = "{{draft_body}}" }
+```
+
+### `type = "calendar_event"`
+
+Creates an event in your CalDAV calendar via `PUT` (`If-None-Match: *`, so a new resource per delivery). Configure `[actions.calendar]` (`url`, plus `username`/`password_env` or `token_env`) in the config.
+
+| Field | Meaning |
+|---|---|
+| `title` | Event title template (default: the draft title). |
+| `start` | Explicit start as an RFC 3339 template, e.g. `{{starts_at}}` or `{{scheduled_for}}`. |
+| `offset` | Signed offset from the trigger's anchor instant (an event's start time, a timer's slot, else now), e.g. `-24h`. Set either `start` or `offset`, not both. |
+| `duration` | Event length (default `30m`). |
+| `description` | Description template (default: the draft body). |
+
+```toml
+[deliver]
+type = "calendar_event"
+title = "Check in: {{title}}"
+offset = "-24h"
+duration = "30m"
+description = "{{draft_body}}"
+```
+
 ## Template variables
 
-Any `{{name}}` is substituted in `recall_query`, `goal`, `notify_title`, `title`, and `body`. Unknown placeholders are left as-is.
+Any `{{name}}` is substituted in `recall_query`, `goal`, `notify_title`, `title`, and `body` (and in `[deliver]` templates). Unknown placeholders are left as-is. `[deliver]` templates additionally get `draft_title` and `draft_body` (the rendered draft).
 
 For `event_upcoming`: `title`, `date` (e.g. `Sunday 20 December 2026`), `time` (`HH:MM UTC`), `starts_at`, `ends_at`, `location`, `event_kind`, `attendees`, `event_id`, `document_id`, `trigger_id`, `rule_name`, `dedupe_key`.
 

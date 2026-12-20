@@ -108,6 +108,16 @@ notify_title = "Morning brief — {{date}}"
 
 Schedules accept `HH:MM`, `weekdays HH:MM`, `weekends HH:MM`, `mon,thu 18:30`, or `every 6h`. Wall-clock schedules only fire within ten minutes of the scheduled time, so a daemon started later in the day does not replay a missed morning brief; each slot fires once. After editing the rule, run `mimir reload` — no restart needed.
 
+## Deliveries beyond notifications
+
+By default a rule's suggestion becomes a desktop notification when you approve it. A rule can instead declare a `[deliver]` target:
+
+- **email_draft** writes an `.eml` file to `<data_dir>/drafts` (or `actions.drafts_dir`). Nothing is sent; open the draft in your mail client.
+- **home_assistant** calls a service such as `notify.mobile_app_phone` with templated data. Set `[actions.home_assistant] base_url` plus `token_env` (or `token`).
+- **calendar_event** creates an event in a CalDAV calendar, optionally offset from the triggering event or timer (e.g. `offset = "-24h"`). Set `[actions.calendar] url` plus `username`/`password_env` or `token_env`.
+
+`mimir inbox` shows each suggestion's `deliver=` kind before you approve it; approving runs the stored delivery and records the outcome as feedback. See `docs/rules.md` for the full field reference.
+
 ## Memory hygiene
 
 Because one bank is shared, Mimir is strict about what it writes: prose that reads like a sentence about you or your world goes into the fact content; ids, rule names and event types go into metadata. If you write memory yourself with `mimir memory remember`, write it the same way.

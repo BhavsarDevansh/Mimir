@@ -20,7 +20,7 @@ pub mod rrule;
 pub use caldav::{
     CalDavAuth, CalDavClient, CalDavResource, PutEventResult, SyncCollectionResult, parse_icalendar,
 };
-pub use ical::{RawVEvent, parse_ical_to_vevents};
+pub use ical::{RawVEvent, format_vevent, parse_ical_to_vevents};
 pub use rrule::{RRule, parse_rrule};
 
 use thiserror::Error;

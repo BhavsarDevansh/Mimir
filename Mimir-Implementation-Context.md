@@ -10,7 +10,7 @@ Read `docs/architecture.md` first for the design; `docs/rules.md` and `docs/cli.
 
 ## Workspace layout
 
-- `mimir/` — binary crate: clap CLI (`cli.rs`, `commands.rs`), daemon (`daemon.rs`), loopback HTTP API (`server.rs`), typed daemon client (`client.rs`), harness bridge (`harness_runner.rs`), ICS import helper (`calendar_import.rs`), end-to-end test (`tests/slice0_e2e.rs`).
+- `mimir/` — binary crate: clap CLI (`cli.rs`, `commands.rs`), daemon (`daemon.rs`), loopback HTTP API (`server.rs`), typed daemon client (`client.rs`), delivery transports (`delivery.rs`), harness bridge (`harness_runner.rs`), ICS import helper (`calendar_import.rs`), end-to-end test (`tests/slice0_e2e.rs`).
 - `mimir-core/` — `config.rs` (config + env overrides + example TOML), `llm.rs` (OpenAI-compatible client), `harness.rs` (bounded tool loop), `tools/` (trait, registry, builtin tools).
 - `mimir-memory/` — `types.rs` (Mimir-owned memory types + validation), `conventions.rs` (document-id and namespaced tag helpers), `memory.rs` (`Memory` trait), `hindsight.rs` (REST adapter), `fake.rs` (in-memory double).
 - `mimir-agency/` — `trigger.rs`, `event.rs`, `rule.rs`, `schedule.rs`, `scoring.rs`, `policy.rs`, `ledger.rs`, `engine.rs`, `actions.rs`, `feedback.rs`, `scheduler.rs`, `webhook.rs`, `clock.rs`, `error.rs`.
@@ -32,7 +32,6 @@ calendar `.ics` → typed `CalendarEvent` + Hindsight document (same stable id) 
 
 ## Known follow-ups
 
-- Additional deliver actions: calendar write-back, Home Assistant, email draft.
 - Richer webhook-driven standing rules (currently tag-subscription `memory_changed`).
 - Ledger pruning for long-lived installs (processed triggers, old webhook_events, and old decisions currently accumulate).
 - Hindsight reranker tuning for faster recall (locally: per-budget candidate caps 50/100/300, 4 ONNX threads, 256-token pairs, int8 quantized MiniLM-L-6 — recall now ~1.5–3 s; the harness also caps repeated tool calls at 3 and bounds every run with `max_seconds`).

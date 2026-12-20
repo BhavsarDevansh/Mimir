@@ -158,6 +158,44 @@ pub fn parse_ical_datetime(value: &str, tzid: Option<&str>) -> Option<DateTime<U
     None
 }
 
+/// Render a minimal single-`VEVENT` iCalendar document for CalDAV write-back.
+///
+/// Times are written in UTC; text properties are escaped per RFC 5545.
+pub fn format_vevent(
+    uid: &str,
+    summary: &str,
+    starts_at: DateTime<Utc>,
+    ends_at: DateTime<Utc>,
+    description: Option<&str>,
+) -> String {
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".to_string(),
+        "PRODID:-//Mimir//EN".to_string(),
+        "BEGIN:VEVENT".to_string(),
+        format!("UID:{}", escape_ical_text(uid)),
+        format!("DTSTAMP:{}", Utc::now().format("%Y%m%dT%H%M%SZ")),
+        format!("DTSTART:{}", starts_at.format("%Y%m%dT%H%M%SZ")),
+        format!("DTEND:{}", ends_at.format("%Y%m%dT%H%M%SZ")),
+        format!("SUMMARY:{}", escape_ical_text(summary)),
+    ];
+    if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
+        lines.push(format!("DESCRIPTION:{}", escape_ical_text(description)));
+    }
+    lines.push("END:VEVENT".to_string());
+    lines.push("END:VCALENDAR".to_string());
+    format!("{}\r\n", lines.join("\r\n"))
+}
+
+fn escape_ical_text(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace('\n', "\\n")
+        .replace('\r', "")
+}
+
 /// Extract a human display name from an `ATTENDEE`/`ORGANIZER` property.
 ///
 /// Prefers the `CN` ("common name") parameter (surrounding quotes stripped);
@@ -321,6 +359,28 @@ END:VCALENDAR\r\n";
             override_event.starts_at.unwrap().to_rfc3339(),
             "2027-01-10T21:00:00+00:00"
         );
+    }
+
+    #[test]
+    fn format_vevent_escapes_text_and_writes_utc_times() {
+        let ical = format_vevent(
+            "mimir-1",
+            "Check in, online; now",
+            DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            DateTime::parse_from_rfc3339("2026-12-20T09:30:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            Some("Line one\nLine two"),
+        );
+        assert!(ical.starts_with("BEGIN:VCALENDAR\r\n"));
+        assert!(ical.ends_with("END:VCALENDAR\r\n"));
+        assert!(ical.contains("UID:mimir-1\r\n"));
+        assert!(ical.contains("DTSTART:20261220T090000Z\r\n"));
+        assert!(ical.contains("DTEND:20261220T093000Z\r\n"));
+        assert!(ical.contains("SUMMARY:Check in\\, online\\; now\r\n"));
+        assert!(ical.contains("DESCRIPTION:Line one\\nLine two\r\n"));
     }
 
     #[test]

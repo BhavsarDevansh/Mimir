@@ -14,7 +14,7 @@ mimir (binary: CLI + daemon + HTTP API)
 ```
 
 - `mimir-memory` depends on nothing Mimir-specific. It is the only crate that knows Hindsight's wire format.
-- `mimir-agency` depends on memory and calendar, never on the LLM client or the daemon. Its boundaries (`AgentRunner`, `Notifier`, `Clock`, `Memory`) make it fully testable without a network.
+- `mimir-agency` depends on memory and calendar, never on the LLM client or the daemon. Its boundaries (`AgentRunner`, `Deliverer`/`Notifier`, `Clock`, `Memory`) make it fully testable without a network.
 - `mimir-core` is infrastructure: config, LLM client, harness loop, tools.
 - `mimir` wires everything: daemon tasks, the HTTP API, the CLI.
 
@@ -70,6 +70,16 @@ Every evaluated rule produces a `DecisionRecord` (rule name + version, score, ou
 Approvals are the user's inbox: pending, executed, rejected, or failed. `approve` delivers the stored `DeliverAction`, marks the approval executed, and retains a feedback document (`mimir:feedback:<approval-id>`, tags `outcome:accepted`, `rule:<name>`) with plain prose about what the user approved. `reject` retains the rejection (`outcome:rejected`) and delivers nothing. Automatic notifications also retain a feedback document (`outcome:delivered`). Hindsight's consolidation can then synthesize observations and refresh preference mental models from this feedback.
 
 A decision on an approval is claimed in-process before any await and the status write is a conditional transition (`pending → executed/rejected/failed`), so concurrent approve/reject requests on the same suggestion deliver at most once; the second gets a 409 conflict (or `InvalidState` from the engine).
+
+## Deliveries
+
+A rule's draft is delivered through the typed `DeliverAction` enum: `notify` (desktop notification), `email_draft`, `calendar_event`, and `home_assistant`. The engine renders the rule's optional `[deliver]` target at decision time (templates over the trigger vars plus `draft_title`/`draft_body`), so the concrete action — including a calendar event's resolved start/end and Home Assistant's rendered JSON — is stored on the approval and executed unchanged when approved. `suggest`-mode approvals are executed on approve; `notify`-mode rules execute immediately. Delivery goes through the `Deliverer` boundary (`NotifyOnly` wraps a notifier for tests; the daemon's `SystemDeliverer` dispatches to the real transports). Execution failures mark an approval `failed` (or a decision `failed` in `notify` mode) and never report success.
+
+The daemon's `SystemDeliverer` (`mimir/src/delivery.rs`):
+- **email_draft** writes `<actions.drafts_dir or data_dir/drafts>/<timestamp>-<slug>-<id>.eml` with `To`/`Subject` headers (CR/LF stripped) and a plain-text body. Nothing is sent.
+- **home_assistant** `POST`s JSON to `{base_url}/api/services/{domain}/{service}` with a bearer token. The token comes from `actions.home_assistant.token_env` (if set) or `token`; the bearer token for CalDAV uses the same precedence.
+- **calendar_event** renders a single-`VEVENT` iCalendar document (RFC 5545 text escaping, UTC times) and `PUT`s it to `{actions.calendar.url}/{uid}.ics` with `If-None-Match: *`.
+- Secrets in `actions` config are redacted in `Debug` output; token/password values are read from environment variables when a `*_env` name is configured.
 
 ## Operational ledger (`mimir-agency::ledger`)
 
@@ -148,4 +158,4 @@ The CLI `run`/`chat` path uses the full registry and prepends a preference-menta
 - Recurrence expansion covers the documented RRULE subset; unsupported parts fall back to the single master occurrence rather than approximating. A recurring series' Hindsight document is retained once for the series; individual occurrences are not separately retained.
 - Hindsight `recall` latency is dominated by its local cross-encoder reranker (measured 14–33 s at `mid` on this machine, roughly proportional to the candidate count); Mimir defaults recall to `low` and bounds every harness run by `agent.max_seconds`, while the preference mental model gives the harness a cheap standing-context path.
 - Calendar ingestion is an `.ics` import plus `mimir calendar sync` (CalDAV sync-collection with a stored cursor; server-reported deletions and cancelled VEVENTs tombstone the record and its memory document).
-- Actions are `notify` and `agent_run`; calendar write-back, Home Assistant, and email remain future capabilities.
+- Deliveries are notifications, email draft files, Home Assistant service calls, and CalDAV event creation; email is drafted to disk, not sent, and Home Assistant/CalDAV calls are single-shot with no retry queue.

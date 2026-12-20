@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use mimir_agency::{
-    AgencyEngine, Clock, Ledger, Notifier, RuleSet, SystemClock, SystemNotifier, Trigger,
-    due_event_triggers, due_timer_triggers,
+    AgencyEngine, Clock, Deliverer, Ledger, Notifier, RuleSet, SystemClock, SystemNotifier,
+    Trigger, due_event_triggers, due_timer_triggers,
 };
 use mimir_memory::{HindsightMemory, Memory};
 use tokio::sync::{mpsc, watch};
@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 use mimir_core::Config;
 
+use crate::delivery::SystemDeliverer;
 use crate::harness_runner::HarnessRunner;
 use crate::server::{AppState, router, warn_if_unsecured_webhook};
 
@@ -55,13 +56,15 @@ pub async fn run_daemon(config: Config) -> anyhow::Result<()> {
         mimir_core::config::NotificationMode::System => Arc::new(SystemNotifier),
         mimir_core::config::NotificationMode::Log => Arc::new(mimir_agency::LogNotifier),
     };
+    let deliverer: Arc<dyn Deliverer> =
+        Arc::new(SystemDeliverer::new(notifier, Arc::new(config.clone())));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let engine = Arc::new(AgencyEngine::new(
         memory.clone(),
         ledger,
         rules,
         agent,
-        notifier,
+        deliverer,
         clock.clone(),
     ));
 

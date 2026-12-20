@@ -16,15 +16,18 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::actions::{AgentRunRequest, AgentRunner, DeliverAction, Notifier};
+use crate::actions::{AgentRunRequest, AgentRunner, DeliverAction, Deliverer};
 use crate::clock::Clock;
 use crate::error::AgencyError;
 use crate::feedback::{approval_feedback_doc, delivered_feedback_doc};
 use crate::ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger};
 use crate::policy::{self, PolicyDecision};
-use crate::rule::{Rule, RuleAction, RuleSet, render_template, template_vars};
+use crate::rule::{
+    Rule, RuleAction, RuleDeliver, RuleSet, parse_duration, parse_offset_duration, render_template,
+    render_value_templates, template_vars,
+};
 use crate::scoring::{self, Score};
-use crate::trigger::Trigger;
+use crate::trigger::{Trigger, TriggerPayload};
 
 /// The outcome of evaluating one rule against one trigger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,14 +88,14 @@ impl DecisionOutcome {
     }
 }
 
-/// The engine wiring: memory, ledger, rules, the agent runner, the notifier,
+/// The engine wiring: memory, ledger, rules, the agent runner, the deliverer,
 /// and the clock.
 pub struct AgencyEngine {
     memory: Arc<dyn Memory>,
     ledger: Ledger,
     rules: RwLock<RuleSet>,
     agent: Arc<dyn AgentRunner>,
-    notifier: Arc<dyn Notifier>,
+    deliverer: Arc<dyn Deliverer>,
     clock: Arc<dyn Clock>,
     /// One async lock per rule name: triggers that match the same rule are
     /// evaluated one at a time, so cooldown reads and firing stay consistent
@@ -109,7 +112,7 @@ impl AgencyEngine {
         ledger: Ledger,
         rules: RuleSet,
         agent: Arc<dyn AgentRunner>,
-        notifier: Arc<dyn Notifier>,
+        deliverer: Arc<dyn Deliverer>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
@@ -117,7 +120,7 @@ impl AgencyEngine {
             ledger,
             rules: RwLock::new(rules),
             agent,
-            notifier,
+            deliverer,
             clock,
             rule_locks: Mutex::new(HashMap::new()),
             approvals_in_flight: Mutex::new(HashSet::new()),
@@ -253,24 +256,30 @@ impl AgencyEngine {
                     .draft(rule, trigger, &evidence, mental_model.as_ref())
                     .await
                 {
-                    Ok((title, body)) => {
-                        let approval = self
-                            .queue_suggestion(
-                                &decision_id,
-                                rule,
-                                trigger,
-                                title,
-                                body,
-                                &evidence,
-                                now,
-                            )
-                            .await?;
-                        self.ledger.touch_rule_fired(&rule.name, now).await?;
-                        DecisionOutcome::Suggested {
-                            approval_id: approval.id,
-                            reason,
+                    Ok((title, body)) => match build_delivery(rule, trigger, &title, &body, now) {
+                        Ok(deliver) => {
+                            let approval = self
+                                .queue_suggestion(
+                                    &decision_id,
+                                    rule,
+                                    trigger,
+                                    title,
+                                    body,
+                                    deliver,
+                                    &evidence,
+                                    now,
+                                )
+                                .await?;
+                            self.ledger.touch_rule_fired(&rule.name, now).await?;
+                            DecisionOutcome::Suggested {
+                                approval_id: approval.id,
+                                reason,
+                            }
                         }
-                    }
+                        Err(e) => DecisionOutcome::Failed {
+                            reason: format!("preparing delivery failed: {e}"),
+                        },
+                    },
                     Err(e) => DecisionOutcome::Failed {
                         reason: format!("drafting suggestion failed: {e}"),
                     },
@@ -281,18 +290,32 @@ impl AgencyEngine {
                     .draft(rule, trigger, &evidence, mental_model.as_ref())
                     .await
                 {
-                    Ok((title, body)) => match self.notifier.notify(&title, &body).await {
-                        Ok(()) => {
-                            let doc =
-                                delivered_feedback_doc(&rule.name, &trigger.id, &title, &body, now);
-                            if let Err(e) = self.memory.retain(doc).await {
-                                warn!(error = %e, "failed to retain delivered-notification feedback");
+                    Ok((title, body)) => match build_delivery(rule, trigger, &title, &body, now) {
+                        Ok(deliver) => {
+                            let kind = deliver.kind();
+                            match self.deliverer.deliver(&deliver).await {
+                                Ok(()) => {
+                                    let doc = delivered_feedback_doc(
+                                        &rule.name,
+                                        &trigger.id,
+                                        kind,
+                                        &title,
+                                        &body,
+                                        now,
+                                    );
+                                    if let Err(e) = self.memory.retain(doc).await {
+                                        warn!(error = %e, "failed to retain delivery feedback");
+                                    }
+                                    self.ledger.touch_rule_fired(&rule.name, now).await?;
+                                    DecisionOutcome::Notified { title }
+                                }
+                                Err(e) => DecisionOutcome::Failed {
+                                    reason: e.to_string(),
+                                },
                             }
-                            self.ledger.touch_rule_fired(&rule.name, now).await?;
-                            DecisionOutcome::Notified { title }
                         }
                         Err(e) => DecisionOutcome::Failed {
-                            reason: format!("notification failed: {e}"),
+                            reason: format!("preparing delivery failed: {e}"),
                         },
                     },
                     Err(e) => DecisionOutcome::Failed {
@@ -400,6 +423,7 @@ impl AgencyEngine {
         trigger: &Trigger,
         title: String,
         body: String,
+        deliver: DeliverAction,
         evidence: &[Evidence],
         now: DateTime<Utc>,
     ) -> Result<Approval, AgencyError> {
@@ -411,7 +435,7 @@ impl AgencyEngine {
             title: title.clone(),
             body: body.clone(),
             status: ApprovalStatus::Pending,
-            deliver: DeliverAction::Notify { title, body },
+            deliver,
             evidence: evidence.to_vec(),
             created_at: now,
             decided_at: None,
@@ -457,10 +481,7 @@ impl AgencyEngine {
             )));
         }
         let now = self.clock.now();
-        let deliver_result = match &approval.deliver {
-            DeliverAction::Notify { title, body } => self.notifier.notify(title, body).await,
-        };
-        if let Err(e) = deliver_result {
+        if let Err(e) = self.deliverer.deliver(&approval.deliver).await {
             let _ = self
                 .ledger
                 .transition_approval(
@@ -549,6 +570,105 @@ impl Drop for ApprovalClaim<'_> {
     }
 }
 
+/// Build the concrete delivery for a rule's draft.
+fn build_delivery(
+    rule: &Rule,
+    trigger: &Trigger,
+    title: &str,
+    body: &str,
+    now: DateTime<Utc>,
+) -> Result<DeliverAction, AgencyError> {
+    let mut vars = template_vars(trigger, &rule.name);
+    vars.insert("draft_title", title.to_string());
+    vars.insert("draft_body", body.to_string());
+    match &rule.deliver {
+        RuleDeliver::Notify => Ok(DeliverAction::Notify {
+            title: title.to_string(),
+            body: body.to_string(),
+        }),
+        RuleDeliver::EmailDraft { to } => Ok(DeliverAction::EmailDraft {
+            to: to.clone(),
+            subject: title.to_string(),
+            body: body.to_string(),
+        }),
+        RuleDeliver::HomeAssistant { service, data } => {
+            let rendered = data
+                .as_ref()
+                .map(|data| render_value_templates(data, &vars))
+                .unwrap_or_else(|| serde_json::json!({}));
+            Ok(DeliverAction::HomeAssistant {
+                service: service.clone(),
+                data: rendered,
+            })
+        }
+        RuleDeliver::CalendarEvent {
+            title: title_tpl,
+            start,
+            offset,
+            duration,
+            description,
+        } => {
+            let starts_at = if let Some(template) = start {
+                let rendered = render_template(template, &vars);
+                DateTime::parse_from_rfc3339(rendered.trim())
+                    .map_err(|e| {
+                        AgencyError::Rule(format!(
+                            "deliver.start `{rendered}` is not an RFC 3339 time: {e}"
+                        ))
+                    })?
+                    .with_timezone(&Utc)
+            } else {
+                let base = trigger_anchor(trigger).unwrap_or(now);
+                match offset {
+                    Some(raw) => {
+                        let shift = parse_offset_duration(raw)
+                            .map_err(|e| AgencyError::Rule(format!("deliver.offset: {e}")))?;
+                        base.checked_add_signed(shift).ok_or_else(|| {
+                            AgencyError::Rule("deliver.offset overflows the calendar".into())
+                        })?
+                    }
+                    None => base,
+                }
+            };
+            let duration = match duration {
+                Some(raw) => {
+                    let parsed = parse_duration(raw)
+                        .map_err(|e| AgencyError::Rule(format!("deliver.duration: {e}")))?;
+                    chrono::Duration::from_std(parsed)
+                        .map_err(|e| AgencyError::Rule(format!("deliver.duration: {e}")))?
+                }
+                None => chrono::Duration::minutes(30),
+            };
+            let ends_at = starts_at.checked_add_signed(duration).ok_or_else(|| {
+                AgencyError::Rule("deliver.start + duration overflows the calendar".into())
+            })?;
+            let title = title_tpl
+                .as_deref()
+                .map(|template| render_template(template, &vars))
+                .unwrap_or_else(|| title.to_string());
+            let description = description
+                .as_deref()
+                .map(|template| render_template(template, &vars))
+                .unwrap_or_else(|| body.to_string());
+            Ok(DeliverAction::CalendarEvent {
+                title,
+                starts_at,
+                ends_at,
+                description,
+            })
+        }
+    }
+}
+
+/// The instant a trigger is anchored to for relative calendar offsets.
+fn trigger_anchor(trigger: &Trigger) -> Option<DateTime<Utc>> {
+    match &trigger.payload {
+        TriggerPayload::EventUpcoming(event) => Some(event.starts_at),
+        TriggerPayload::Timer(timer) => Some(timer.scheduled_for.with_timezone(&Utc)),
+        TriggerPayload::MemoryChanged(_) => None,
+    }
+}
+
 fn decision_record(
     id: String,
     rule: &Rule,
@@ -591,7 +711,9 @@ pub fn preview_score(trigger: &Trigger, now: DateTime<Utc>) -> Score {
 mod tests {
     use super::*;
     use crate::actions::AgentRunner;
-    use crate::actions::{AgentRunOutput, RecordingNotifier};
+    use crate::actions::{
+        AgentRunOutput, Deliverer, NotifyOnly, RecordingDeliverer, RecordingNotifier,
+    };
     use crate::clock::FixedClock;
     use crate::ledger::Ledger;
     use crate::rule::RuleSet;
@@ -740,13 +862,14 @@ body = "Starts {{time}} from {{location}}."
             .collect();
         let rule_set = RuleSet::new(parsed).unwrap();
         let notifier = Arc::new(RecordingNotifier::new());
+        let deliverer = Arc::new(NotifyOnly(notifier.clone()));
         let agent = Arc::new(agent);
         let engine = AgencyEngine::new(
             memory.clone(),
             ledger,
             rule_set,
             agent.clone(),
-            notifier.clone(),
+            deliverer,
             Arc::new(FixedClock::utc(now())),
         );
         Fixture {
@@ -899,6 +1022,171 @@ body = "Scheduled {{schedule}} at {{time}}"
         );
     }
 
+    async fn engine_with_deliverer(rules: &[&str], deliverer: Arc<dyn Deliverer>) -> AgencyEngine {
+        let memory = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let parsed: Vec<Rule> = rules
+            .iter()
+            .map(|rule| RuleSet::parse_rule(rule).unwrap())
+            .collect();
+        AgencyEngine::new(
+            memory,
+            ledger,
+            RuleSet::new(parsed).unwrap(),
+            Arc::new(FakeAgent::new("Draft body.")),
+            deliverer,
+            Arc::new(FixedClock::utc(now())),
+        )
+    }
+
+    #[tokio::test]
+    async fn email_draft_delivery_is_queued_on_the_approval() {
+        const EMAIL_RULE: &str = r#"
+name = "flight.email"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+[policy]
+mode = "suggest"
+[action]
+type = "agent_run"
+goal = "Draft a note for {{title}}"
+[deliver]
+type = "email_draft"
+to = "me@example.com"
+"#;
+        let deliverer = Arc::new(RecordingDeliverer::new());
+        let engine = engine_with_deliverer(&[EMAIL_RULE], deliverer.clone()).await;
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "suggested");
+        let approval = engine.pending_approvals().await.unwrap().remove(0);
+        assert_eq!(
+            approval.deliver,
+            DeliverAction::EmailDraft {
+                to: Some("me@example.com".into()),
+                subject: "Draft a note for Flight NZ123".into(),
+                body: "Draft body.".into(),
+            }
+        );
+        assert!(
+            deliverer.actions().is_empty(),
+            "suggestion waits for approval"
+        );
+        engine.approve(&approval.id).await.unwrap();
+        assert_eq!(deliverer.actions(), vec![approval.deliver.clone()]);
+    }
+
+    #[tokio::test]
+    async fn home_assistant_delivery_renders_data_templates() {
+        const HA_RULE: &str = r#"
+name = "flight.ha"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+[policy]
+mode = "notify"
+[action]
+type = "notify"
+title = "Flight soon"
+body = "Leaving for {{location}}"
+[deliver]
+type = "home_assistant"
+service = "notify.phone"
+data = { message = "{{draft_body}}", title = "{{draft_title}}", event = "{{title}}" }
+"#;
+        let deliverer = Arc::new(RecordingDeliverer::new());
+        let engine = engine_with_deliverer(&[HA_RULE], deliverer.clone()).await;
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "notified");
+        assert_eq!(
+            deliverer.actions(),
+            vec![DeliverAction::HomeAssistant {
+                service: "notify.phone".into(),
+                data: serde_json::json!({
+                    "message": "Leaving for Auckland Airport",
+                    "title": "Flight soon",
+                    "event": "Flight NZ123"
+                }),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn calendar_event_delivery_uses_offset_from_the_trigger_anchor() {
+        const CAL_RULE: &str = r#"
+name = "flight.reminder"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+[policy]
+mode = "suggest"
+[action]
+type = "agent_run"
+goal = "Prepare check-in for {{title}}"
+[deliver]
+type = "calendar_event"
+title = "Check in: {{title}}"
+offset = "-24h"
+duration = "45m"
+description = "Notes: {{draft_body}}"
+"#;
+        let deliverer = Arc::new(RecordingDeliverer::new());
+        let engine = engine_with_deliverer(&[CAL_RULE], deliverer.clone()).await;
+        let trigger = flight_trigger(5);
+        let flight_start = match &trigger.payload {
+            TriggerPayload::EventUpcoming(event) => event.starts_at,
+            other => panic!("expected event trigger, got {other:?}"),
+        };
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "suggested");
+        let approval = engine.pending_approvals().await.unwrap().remove(0);
+        assert_eq!(
+            approval.deliver,
+            DeliverAction::CalendarEvent {
+                title: "Check in: Flight NZ123".into(),
+                starts_at: flight_start - chrono::Duration::hours(24),
+                ends_at: flight_start - chrono::Duration::hours(24) + chrono::Duration::minutes(45),
+                description: "Notes: Draft body.".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_delivery_template_fails_the_decision() {
+        const BAD_RULE: &str = r#"
+name = "flight.bad"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+[policy]
+mode = "suggest"
+[action]
+type = "notify"
+title = "Bad"
+body = "Body"
+[deliver]
+type = "calendar_event"
+start = "not-a-date"
+"#;
+        let deliverer = Arc::new(RecordingDeliverer::new());
+        let engine = engine_with_deliverer(&[BAD_RULE], deliverer.clone()).await;
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "failed");
+        assert!(
+            records[0].reason.contains("preparing delivery failed"),
+            "{}",
+            records[0].reason
+        );
+        assert!(engine.pending_approvals().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn concurrent_decisions_on_one_approval_deliver_once() {
         let fx = fixture(&[FLIGHT_RULE], FakeAgent::new("Bring a raincoat.")).await;
@@ -1049,7 +1337,7 @@ body = "Scheduled {{schedule}} at {{time}}"
             ledger,
             rules,
             Arc::new(FakeAgent::new("Brief.")),
-            notifier.clone(),
+            Arc::new(NotifyOnly(notifier.clone())),
             Arc::new(clock),
         );
         let trigger = Trigger::new(

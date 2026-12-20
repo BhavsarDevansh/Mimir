@@ -54,20 +54,21 @@ pub fn approval_feedback_doc(approval: &Approval, accepted: bool, now: DateTime<
         .item(item)
 }
 
-/// Build the feedback document for a notification delivered automatically.
+/// Build the feedback document for a delivery made automatically.
 pub fn delivered_feedback_doc(
     rule_name: &str,
     trigger_id: &str,
+    kind: &str,
     title: &str,
     body: &str,
     now: DateTime<Utc>,
 ) -> RetainDoc {
     let content = format!(
-        "Mimir sent a notification \"{title}\" from the \"{rule_name}\" rule: {}",
+        "Mimir delivered \"{title}\" (via {kind}) from the \"{rule_name}\" rule: {}",
         cap(body, MAX_BODY_CHARS)
     );
     let item = RetainItem::new(content)
-        .with_context("Record of an automatic Mimir notification")
+        .with_context("Record of an automatic Mimir delivery")
         .with_timestamp(now)
         .with_metadata("rule", rule_name.to_string())
         .with_metadata("trigger_id", trigger_id.to_string());
@@ -144,7 +145,8 @@ mod tests {
     #[test]
     fn delivered_feedback_document_is_unique_per_trigger() {
         let now = approval().created_at;
-        let doc = delivered_feedback_doc("flight.prep", "trigger-1", "Title", "Body", now);
+        let doc =
+            delivered_feedback_doc("flight.prep", "trigger-1", "notify", "Title", "Body", now);
         assert_eq!(doc.document_id, "mimir:feedback:auto-trigger-1");
         assert!(doc.tags.contains(&tag::OUTCOME_DELIVERED.to_string()));
     }

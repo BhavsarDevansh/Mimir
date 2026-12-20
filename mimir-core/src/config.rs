@@ -44,8 +44,75 @@ pub struct Config {
     pub agent: AgentConfig,
     /// Daemon listen address, webhook secret, scheduler cadence.
     pub daemon: DaemonConfig,
+    /// Outbound action settings (email drafts, Home Assistant, CalDAV).
+    pub actions: ActionsConfig,
     /// Optional path overrides (defaults are derived from the OS dirs).
     pub paths: PathsConfig,
+}
+
+/// Outbound action settings for deliverers beyond notifications.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ActionsConfig {
+    /// Directory email drafts are written to (default `<data_dir>/drafts`).
+    pub drafts_dir: Option<PathBuf>,
+    /// Home Assistant REST API settings.
+    pub home_assistant: HomeAssistantConfig,
+    /// CalDAV write-back settings.
+    pub calendar: CalendarActionConfig,
+}
+
+/// Home Assistant REST settings.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HomeAssistantConfig {
+    /// Base URL, e.g. `http://homeassistant.local:8123`.
+    pub base_url: Option<String>,
+    /// Bearer token (long-lived access token). Prefer `token_env`.
+    pub token: Option<String>,
+    /// Name of an environment variable holding the token (takes precedence).
+    pub token_env: Option<String>,
+}
+
+impl std::fmt::Debug for HomeAssistantConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HomeAssistantConfig")
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("token_env", &self.token_env)
+            .finish()
+    }
+}
+
+/// CalDAV write-back settings.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CalendarActionConfig {
+    /// CalDAV calendar collection URL that events are created in.
+    pub url: Option<String>,
+    /// HTTP Basic username.
+    pub username: Option<String>,
+    /// HTTP Basic password. Prefer `password_env`.
+    pub password: Option<String>,
+    /// Name of an environment variable holding the Basic password.
+    pub password_env: Option<String>,
+    /// Bearer token alternative to username/password. Prefer `token_env`.
+    pub token: Option<String>,
+    /// Name of an environment variable holding the bearer token.
+    pub token_env: Option<String>,
+}
+
+impl std::fmt::Debug for CalendarActionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalendarActionConfig")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("password_env", &self.password_env)
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("token_env", &self.token_env)
+            .finish()
+    }
 }
 
 /// LLM provider settings (OpenAI-compatible chat completions).
@@ -344,6 +411,16 @@ worker_concurrency = 4
 notifications = "system"
 # webhook_secret = "set-a-secret-and-register-it-with-hindsight"
 
+[actions]
+# drafts_dir = "…"                # email drafts (default: <data_dir>/drafts)
+[actions.home_assistant]
+# base_url = "http://homeassistant.local:8123"
+# token_env = "HOME_ASSISTANT_TOKEN"   # or token = "…"
+[actions.calendar]
+# url = "https://caldav.example.com/cal/"
+# username = "you@example.com"
+# password_env = "CALDAV_PW"           # or token_env = "CALDAV_TOKEN"
+
 [paths]
 # data_dir = "~/.local/share/mimir"
 # rules_dir = "~/.config/mimir/rules"
@@ -361,6 +438,37 @@ mod tests {
         assert_eq!(cfg.daemon.listen, "127.0.0.1:7777");
         assert_eq!(cfg.daemon.worker_concurrency, 4);
         assert_eq!(cfg.agent.max_rounds, 6);
+        assert_eq!(cfg.actions, ActionsConfig::default());
+        assert!(cfg.actions.home_assistant.base_url.is_none());
+    }
+
+    #[test]
+    fn actions_config_parses_and_redacts_secrets_in_debug() {
+        let toml = r#"
+[actions]
+drafts_dir = "/tmp/drafts"
+[actions.home_assistant]
+base_url = "http://ha.local:8123"
+token = "ha-secret-token"
+[actions.calendar]
+url = "https://caldav.example.com/cal/"
+username = "me@example.com"
+password = "cal-secret-password"
+"#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.actions.drafts_dir, Some(PathBuf::from("/tmp/drafts")));
+        assert_eq!(
+            cfg.actions.home_assistant.base_url.as_deref(),
+            Some("http://ha.local:8123")
+        );
+        assert_eq!(
+            cfg.actions.calendar.username.as_deref(),
+            Some("me@example.com")
+        );
+        let debug = format!("{:?}", cfg.actions);
+        assert!(!debug.contains("ha-secret-token"), "{debug}");
+        assert!(!debug.contains("cal-secret-password"), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
     }
 
     #[test]

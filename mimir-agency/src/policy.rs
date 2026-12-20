@@ -177,6 +177,7 @@ mod tests {
                 title: "t".into(),
                 body: "b".into(),
             },
+            deliver: crate::rule::RuleDeliver::Notify,
             cooldown: None,
         }
     }

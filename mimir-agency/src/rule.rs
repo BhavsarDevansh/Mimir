@@ -182,6 +182,49 @@ pub enum RuleAction {
     },
 }
 
+/// Where a rule's draft is delivered. Defaults to a desktop notification.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RuleDeliver {
+    /// Desktop notification (draft title + body).
+    #[default]
+    Notify,
+    /// Write an `.eml` draft file to the drafts directory.
+    EmailDraft {
+        /// Optional recipient written as the `To` header.
+        #[serde(default)]
+        to: Option<String>,
+    },
+    /// Call a Home Assistant service with templated JSON data.
+    HomeAssistant {
+        /// Service name `domain.service`, e.g. `notify.mobile_app_phone`.
+        service: String,
+        /// JSON object sent as the service data; string values render
+        /// `{{vars}}` templates.
+        #[serde(default)]
+        data: Option<serde_json::Value>,
+    },
+    /// Create a calendar event through CalDAV write-back.
+    CalendarEvent {
+        /// Event title template (default: the draft title).
+        #[serde(default)]
+        title: Option<String>,
+        /// Explicit start as an RFC 3339 template (e.g. `{{starts_at}}`).
+        #[serde(default)]
+        start: Option<String>,
+        /// Start offset from the trigger's anchor instant (an event's
+        /// start, a timer's slot, else now), e.g. `-24h`.
+        #[serde(default)]
+        offset: Option<String>,
+        /// Event duration (default `30m`).
+        #[serde(default)]
+        duration: Option<String>,
+        /// Description template (default: the draft body).
+        #[serde(default)]
+        description: Option<String>,
+    },
+}
+
 /// A proactive rule.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Rule {
@@ -206,6 +249,9 @@ pub struct Rule {
     pub policy: RulePolicy,
     /// Action.
     pub action: RuleAction,
+    /// Where the draft is delivered (default: desktop notification).
+    #[serde(default)]
+    pub deliver: RuleDeliver,
     /// Per-rule cooldown (`12h`, `30m`, …).
     #[serde(default)]
     pub cooldown: Option<String>,
@@ -298,6 +344,70 @@ impl Rule {
             }
             _ => {}
         }
+        match &self.deliver {
+            RuleDeliver::Notify => {}
+            RuleDeliver::EmailDraft { to } => {
+                if let Some(to) = to {
+                    if to.trim().is_empty() || to.contains(['\n', '\r']) {
+                        return Err(AgencyError::Rule(format!(
+                            "rule `{}` deliver.to must be a single non-empty line",
+                            self.name
+                        )));
+                    }
+                }
+            }
+            RuleDeliver::HomeAssistant { service, data } => {
+                let valid = service.split_once('.').is_some_and(|(domain, name)| {
+                    !domain.is_empty()
+                        && !name.is_empty()
+                        && !domain.contains(['/', ' '])
+                        && !name.contains(['/', ' '])
+                });
+                if !valid {
+                    return Err(AgencyError::Rule(format!(
+                        "rule `{}` deliver.service must be `domain.service` (e.g. notify.mobile_app_phone)",
+                        self.name
+                    )));
+                }
+                if let Some(data) = data {
+                    if !data.is_object() {
+                        return Err(AgencyError::Rule(format!(
+                            "rule `{}` deliver.data must be a table",
+                            self.name
+                        )));
+                    }
+                }
+            }
+            RuleDeliver::CalendarEvent {
+                start,
+                offset,
+                duration,
+                ..
+            } => {
+                if start.is_some() && offset.is_some() {
+                    return Err(AgencyError::Rule(format!(
+                        "rule `{}` must set either deliver.start or deliver.offset, not both",
+                        self.name
+                    )));
+                }
+                if let Some(offset) = offset {
+                    parse_offset_duration(offset).map_err(|e| {
+                        AgencyError::Rule(format!(
+                            "rule `{}` has invalid deliver.offset: {e}",
+                            self.name
+                        ))
+                    })?;
+                }
+                if let Some(duration) = duration {
+                    parse_duration(duration).map_err(|e| {
+                        AgencyError::Rule(format!(
+                            "rule `{}` has invalid deliver.duration: {e}",
+                            self.name
+                        ))
+                    })?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -313,6 +423,21 @@ impl Rule {
 /// Parse a human duration such as `24h`, `30m`, `12h 30m`.
 pub fn parse_duration(raw: &str) -> Result<Duration, String> {
     humantime::parse_duration(raw.trim()).map_err(|e| format!("`{raw}`: {e}"))
+}
+
+/// Parse a signed duration such as `-24h`, `+15m`, or `30m` (for offsets).
+pub fn parse_offset_duration(raw: &str) -> Result<chrono::Duration, String> {
+    let trimmed = raw.trim();
+    let (negative, body) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest.trim()),
+        None => (
+            false,
+            trimmed.strip_prefix('+').map(str::trim).unwrap_or(trimmed),
+        ),
+    };
+    let duration = humantime::parse_duration(body).map_err(|e| format!("`{raw}`: {e}"))?;
+    let parsed = chrono::Duration::from_std(duration).map_err(|e| format!("`{raw}`: {e}"))?;
+    Ok(if negative { -parsed } else { parsed })
 }
 
 /// The loaded rule set.
@@ -433,6 +558,28 @@ pub fn template_vars(trigger: &Trigger, rule_name: &str) -> BTreeMap<&'static st
         }
     }
     vars
+}
+
+/// Render `{{var}}` templates inside every string value of a JSON value.
+pub fn render_value_templates(
+    value: &serde_json::Value,
+    vars: &BTreeMap<&'static str, String>,
+) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => serde_json::Value::String(render_template(text, vars)),
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| render_value_templates(item, vars))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), render_value_templates(value, vars)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// Render a `{{var}}` template; unknown placeholders are left as-is.
@@ -722,6 +869,23 @@ notify_title = "Morning brief — {{date}}"
         );
         assert_eq!(vars.get("rule").map(String::as_str), Some("timer.brief"));
         assert!(vars["scheduled_for"].starts_with("2026-12-21T08:00:00+13:00"));
+    }
+
+    #[test]
+    fn rules_render_back_to_toml_including_delivery_targets() {
+        let deliveries = [
+            "",
+            "\n[deliver]\ntype = \"email_draft\"\nto = \"me@example.com\"\n",
+            "\n[deliver]\ntype = \"home_assistant\"\nservice = \"notify.phone\"\n",
+            "\n[deliver]\ntype = \"home_assistant\"\nservice = \"notify.phone\"\ndata = { message = \"{{draft_body}}\" }\n",
+            "\n[deliver]\ntype = \"calendar_event\"\ntitle = \"Check {{title}}\"\noffset = \"-24h\"\nduration = \"30m\"\n",
+        ];
+        for extra in deliveries {
+            let rule = RuleSet::parse_rule(&format!("{SAMPLE_RULE}{extra}")).unwrap();
+            let rendered = toml::to_string_pretty(&rule).unwrap();
+            let reparsed = RuleSet::parse_rule(&rendered).unwrap();
+            assert_eq!(reparsed, rule, "rendered TOML was:\n{rendered}");
+        }
     }
 
     #[test]

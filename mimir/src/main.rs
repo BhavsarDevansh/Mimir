@@ -6,6 +6,7 @@ mod cli;
 mod client;
 mod commands;
 mod daemon;
+mod delivery;
 mod harness_runner;
 mod server;
 

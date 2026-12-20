@@ -9,7 +9,7 @@ Named after the Norse god Mimir, the keeper of wisdom whose severed head preserv
 Mimir is being rebuilt around a simple division of labour:
 
 - **Hindsight is memory.** One personal memory bank holds everything Mimir and the other local agents know about the user: facts, observations, mental models, and documents. Mimir never re-implements a knowledge store.
-- **Mimir is agency.** It ingests structured signals (calendar today, scheduled timer rules), subscribes to memory changes, decides whether something deserves attention with deterministic rules and scoring, and acts: a desktop notification, a queued suggestion for approval, or a bounded agent run that gathers evidence and writes a brief.
+- **Mimir is agency.** It ingests structured signals (calendar today, scheduled timer rules), subscribes to memory changes, decides whether something deserves attention with deterministic rules and scoring, and acts: a desktop notification, an email draft, a Home Assistant call, a calendar event, a queued suggestion for approval, or a bounded agent run that gathers evidence and writes a brief.
 
 The loop:
 
@@ -40,7 +40,6 @@ The reactive side — `mimir run "…"` and `mimir chat` — runs the same bound
 
 The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The next major steps:
 
-- **Real actions beyond notifications** — CalDAV write-back, email drafts, Home Assistant.
 - **Ledger retention** — prune processed triggers, old webhook events, and stale decisions.
 - **Setup and ergonomics** — smoother `mimir init` and webhook wiring, rule dry-runs, richer example rules.
 
@@ -146,6 +145,16 @@ scheduler_interval_secs = 20
 worker_concurrency = 4          # triggers processed at once
 notifications = "system"        # or "log" for headless machines
 # webhook_secret = "…"          # set and register the same secret with Hindsight
+
+[actions]
+# drafts_dir = "…"                # email drafts (default: <data_dir>/drafts)
+[actions.home_assistant]
+# base_url = "http://homeassistant.local:8123"
+# token_env = "HOME_ASSISTANT_TOKEN"   # or token = "…"
+[actions.calendar]
+# url = "https://caldav.example.com/cal/"
+# username = "you@example.com"
+# password_env = "CALDAV_PW"           # or token_env = "CALDAV_TOKEN"
 
 [paths]
 # data_dir = "…"                # ledger.sqlite, mimir.log, mimir.pid

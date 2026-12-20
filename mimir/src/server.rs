@@ -55,7 +55,9 @@ impl From<AgencyError> for ApiError {
         let status = match &err {
             AgencyError::NotFound(_) => StatusCode::NOT_FOUND,
             AgencyError::InvalidState(_) => StatusCode::CONFLICT,
-            AgencyError::Memory(_) | AgencyError::Notify(_) => StatusCode::BAD_GATEWAY,
+            AgencyError::Memory(_) | AgencyError::Notify(_) | AgencyError::Delivery(_) => {
+                StatusCode::BAD_GATEWAY
+            }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, err.to_string())
@@ -426,13 +428,14 @@ body = "{{summary}}"
         }
         let rules = RuleSet::new(rules).unwrap();
         let notifier = Arc::new(RecordingNotifier::new());
+        let deliverer = Arc::new(mimir_agency::NotifyOnly(notifier.clone()));
         let clock: Arc<dyn Clock> = Arc::new(FixedClock::parse_utc("2026-12-19T12:00:00Z"));
         let engine = Arc::new(AgencyEngine::new(
             memory_trait.clone(),
             ledger,
             rules,
             Arc::new(FakeAgent),
-            notifier.clone(),
+            deliverer,
             clock,
         ));
         let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<Trigger>();

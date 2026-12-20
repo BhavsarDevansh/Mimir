@@ -940,6 +940,80 @@ body = "Starts {{date}} {{time}}"
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn email_draft_rule_writes_a_draft_on_approval() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    std::fs::write(
+        rules_dir.join("flight_email.toml"),
+        r#"
+name = "flight.email"
+[trigger]
+kind = "event_upcoming"
+within = "24h"
+[policy]
+mode = "suggest"
+[action]
+type = "notify"
+title = "Email for {{title}}"
+body = "Draft note about {{title}}."
+[deliver]
+type = "email_draft"
+to = "me@example.com"
+"#,
+    )
+    .unwrap();
+
+    let ics_path = write_ics(&dir);
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+    let out = run_mimir(&config, &["calendar", "import", ics_path.to_str().unwrap()]).await;
+    assert!(out.status.success(), "import failed: {}", stderr(&out));
+
+    let mut approval_id: Option<String> = None;
+    for _ in 0..100 {
+        let out = run_mimir(&config, &["inbox", "--json"]).await;
+        if out.status.success() {
+            let value = json_output(&out).await;
+            if let Some(first) = value.as_array().and_then(|items| items.first()) {
+                assert_eq!(first["deliver"]["type"], "email_draft");
+                approval_id = first["id"].as_str().map(str::to_string);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let approval_id = approval_id.expect("email suggestion should reach the inbox");
+    let out = run_mimir(&config, &["approve", &approval_id]).await;
+    assert!(out.status.success(), "approve failed: {}", stderr(&out));
+
+    let drafts_dir = dir.path().join("data").join("drafts");
+    let entries: Vec<_> = std::fs::read_dir(&drafts_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1, "one draft file: {entries:?}");
+    let content = std::fs::read_to_string(&entries[0]).unwrap();
+    assert!(content.contains("To: me@example.com"), "{content}");
+    assert!(
+        content.contains("Subject: Email for Flight NZ123 to Wellington"),
+        "{content}"
+    );
+    assert!(
+        content.contains("Draft note about Flight NZ123 to Wellington."),
+        "{content}"
+    );
+
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reload_command_loads_a_new_rule_file() {
     let server = MockServer::start().await;
     mount_backend(&server).await;

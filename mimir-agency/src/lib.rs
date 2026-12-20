@@ -41,8 +41,8 @@ pub mod trigger;
 pub mod webhook;
 
 pub use actions::{
-    AgentRunOutput, AgentRunRequest, AgentRunner, DeliverAction, LogNotifier, Notifier,
-    RecordingNotifier, SystemNotifier,
+    AgentRunOutput, AgentRunRequest, AgentRunner, DeliverAction, Deliverer, LogNotifier, Notifier,
+    NotifyOnly, RecordingDeliverer, RecordingNotifier, SystemNotifier,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use engine::{AgencyEngine, DecisionOutcome};
@@ -52,7 +52,7 @@ pub use event::{
 };
 pub use ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger};
 pub use policy::{PolicyDecision, QuietHours};
-pub use rule::{Rule, RuleSet};
+pub use rule::{Rule, RuleDeliver, RuleSet};
 pub use schedule::Schedule;
 pub use scheduler::{due_event_triggers, due_timer_triggers, upcoming_event_trigger};
 pub use scoring::Score;

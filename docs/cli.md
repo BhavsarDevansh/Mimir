@@ -25,8 +25,8 @@ Both work without the daemon; they need only the config and Hindsight.
 
 | Command | Description |
 |---|---|
-| `mimir inbox [--all] [--limit N] [--json]` | Pending suggestions (or history with `--all`). |
-| `mimir approve APPROVAL_ID [--json]` | Deliver the suggestion, mark it executed, retain acceptance feedback. |
+| `mimir inbox [--all] [--limit N] [--json]` | Pending suggestions (or history with `--all`); each shows its delivery target (`deliver=notify`, `email_draft`, `home_assistant`, or `calendar_event`). |
+| `mimir approve APPROVAL_ID [--json]` | Execute the suggestion's delivery (notification, email draft, Home Assistant call, or calendar event), mark it executed, retain acceptance feedback. |
 | `mimir reject APPROVAL_ID [--json]` | Mark it rejected and retain rejection feedback. |
 
 ## Rules

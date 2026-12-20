@@ -26,6 +26,10 @@ pub enum AgencyError {
     /// Delivering a notification failed.
     #[error("notification failed: {0}")]
     Notify(String),
+    /// Executing a delivery action (email draft, Home Assistant, calendar)
+    /// failed.
+    #[error("delivery failed: {0}")]
+    Delivery(String),
     /// A filesystem operation failed.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

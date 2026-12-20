@@ -4,15 +4,19 @@
 //! agent run ([`AgentRunner`]). The engine only executes via these traits, so
 //! tests can assert exactly what was delivered.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use mimir_memory::{Evidence, MentalModel};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgencyError;
 use crate::trigger::Trigger;
 
-/// What happens after the user approves a suggestion.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What happens after the user approves a suggestion (or when a `notify`-mode
+/// rule fires): a concrete, fully rendered delivery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeliverAction {
     /// Deliver a desktop notification.
@@ -22,6 +26,103 @@ pub enum DeliverAction {
         /// Notification body.
         body: String,
     },
+    /// Write an `.eml` draft file to the drafts directory.
+    EmailDraft {
+        /// Optional recipient written as the `To` header.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        /// Email subject (the draft title).
+        subject: String,
+        /// Email body (the draft body).
+        body: String,
+    },
+    /// Create an event through CalDAV write-back.
+    CalendarEvent {
+        /// Event title.
+        title: String,
+        /// Event start (UTC).
+        starts_at: DateTime<Utc>,
+        /// Event end (UTC).
+        ends_at: DateTime<Utc>,
+        /// Event description.
+        description: String,
+    },
+    /// Call a Home Assistant service.
+    HomeAssistant {
+        /// Service name `domain.service`.
+        service: String,
+        /// JSON service data (templates already rendered).
+        data: serde_json::Value,
+    },
+}
+
+impl DeliverAction {
+    /// Short label for the delivery target.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Notify { .. } => "notify",
+            Self::EmailDraft { .. } => "email_draft",
+            Self::CalendarEvent { .. } => "calendar_event",
+            Self::HomeAssistant { .. } => "home_assistant",
+        }
+    }
+}
+
+/// Executes a concrete delivery action.
+#[async_trait]
+pub trait Deliverer: Send + Sync {
+    /// Deliver the action, returning an error if the transport failed.
+    async fn deliver(&self, action: &DeliverAction) -> Result<(), AgencyError>;
+}
+
+/// A deliverer that supports only desktop notifications, wrapping a
+/// [`Notifier`]. Used where no outbound integrations are configured (and in
+/// tests that assert on notifications).
+pub struct NotifyOnly(pub Arc<dyn Notifier>);
+
+#[async_trait]
+impl Deliverer for NotifyOnly {
+    async fn deliver(&self, action: &DeliverAction) -> Result<(), AgencyError> {
+        match action {
+            DeliverAction::Notify { title, body } => self.0.notify(title, body).await,
+            other => Err(AgencyError::Notify(format!(
+                "delivery action `{}` is not supported by this Mimir (only notify is configured)",
+                other.kind()
+            ))),
+        }
+    }
+}
+
+/// A deliverer that records every action in memory (tests and dry runs).
+#[derive(Debug, Default)]
+pub struct RecordingDeliverer {
+    actions: std::sync::Mutex<Vec<DeliverAction>>,
+}
+
+impl RecordingDeliverer {
+    /// Create an empty recording deliverer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Actions delivered so far.
+    pub fn actions(&self) -> Vec<DeliverAction> {
+        self.actions
+            .lock()
+            .expect("recording deliverer lock poisoned")
+            .clone()
+    }
+}
+
+#[async_trait]
+impl Deliverer for RecordingDeliverer {
+    async fn deliver(&self, action: &DeliverAction) -> Result<(), AgencyError> {
+        self.actions
+            .lock()
+            .expect("recording deliverer lock poisoned")
+            .push(action.clone());
+        Ok(())
+    }
 }
 
 /// Delivers a notification to the user.

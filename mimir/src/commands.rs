@@ -499,8 +499,9 @@ fn print_approval(approval: &Approval) {
         println!("    {line}");
     }
     println!(
-        "    rule={}  evidence={}  created={}",
+        "    rule={}  deliver={}  evidence={}  created={}",
         approval.rule_name,
+        approval.deliver.kind(),
         approval.evidence.len(),
         fmt_time(approval.created_at)
     );

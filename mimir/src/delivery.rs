@@ -1,5 +1,6 @@
 //! Concrete delivery transports behind [`Deliverer`]: desktop notifications,
-//! email draft files, Home Assistant service calls, CalDAV write-back, and
+//! email draft files, Home Assistant service calls, calendar events (stored in
+//! Mimir's calendar and pushed to CalDAV when configured), reminders, and
 //! approved memory forgets.
 
 use std::path::PathBuf;
@@ -7,11 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use mimir_agency::{AgencyError, DeliverAction, Deliverer, Ledger, Notifier, Reminder};
-use mimir_calendar::{CalDavAuth, CalDavClient, format_vevent};
-use mimir_core::config::{CalendarActionConfig, Config};
+use chrono::Utc;
+use mimir_agency::{
+    AgencyError, DeliverAction, Deliverer, Ledger, NewCalendarEvent, Notifier, Reminder,
+};
+use mimir_core::config::Config;
 use mimir_memory::Memory;
+
+use crate::calendar_write::CalendarWriter;
 
 /// Dispatches each [`DeliverAction`] to its configured transport.
 pub struct SystemDeliverer {
@@ -132,35 +136,6 @@ impl SystemDeliverer {
         }
         Ok(())
     }
-
-    async fn deliver_calendar_event(
-        &self,
-        title: &str,
-        starts_at: DateTime<Utc>,
-        ends_at: DateTime<Utc>,
-        description: &str,
-    ) -> Result<(), AgencyError> {
-        let cfg = &self.config.actions.calendar;
-        let url = cfg
-            .url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AgencyError::Delivery("actions.calendar.url is not configured".into())
-            })?;
-        let auth = calendar_auth(cfg)?;
-        let client = CalDavClient::with_default_http(auth)
-            .map_err(|e| AgencyError::Delivery(format!("caldav client: {e}")))?;
-        let uid = format!("mimir-{}", uuid::Uuid::new_v4().simple());
-        let ical = format_vevent(&uid, title, starts_at, ends_at, Some(description));
-        let href = format!("{}/{uid}.ics", url.trim_end_matches('/'));
-        client
-            .put_event(&href, &ical, None)
-            .await
-            .map_err(|e| AgencyError::Delivery(format!("calendar write-back failed: {e}")))?;
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -179,9 +154,25 @@ impl Deliverer for SystemDeliverer {
                 starts_at,
                 ends_at,
                 description,
+                location,
             } => {
-                self.deliver_calendar_event(title, *starts_at, *ends_at, description)
-                    .await
+                let draft = NewCalendarEvent::new(
+                    title,
+                    *starts_at,
+                    *ends_at,
+                    location.as_deref(),
+                    Some(description.as_str()),
+                    Utc::now(),
+                )
+                .map_err(|e| AgencyError::Delivery(format!("invalid calendar event: {e}")))?;
+                CalendarWriter::new(
+                    Arc::clone(&self.config),
+                    self.ledger.clone(),
+                    Arc::clone(&self.memory),
+                )
+                .create(draft)
+                .await
+                .map(|_| ())
             }
             DeliverAction::MemoryForget { document_id, .. } => {
                 self.memory.delete_document(document_id).await.map_err(|e| {
@@ -244,7 +235,7 @@ fn filename_slug(subject: &str) -> String {
 }
 
 /// Resolve a secret from an environment variable (when named) or a literal.
-fn resolve_secret(
+pub(crate) fn resolve_secret(
     literal: Option<&str>,
     env_name: Option<&str>,
     what: &str,
@@ -267,48 +258,10 @@ fn resolve_secret(
         .ok_or_else(|| AgencyError::Delivery(format!("{what} is not configured")))
 }
 
-fn calendar_auth(cfg: &CalendarActionConfig) -> Result<CalDavAuth, AgencyError> {
-    let token_env = cfg
-        .token_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty());
-    let token = if let Some(name) = token_env {
-        Some(resolve_secret(None, Some(name), "actions.calendar.token")?)
-    } else {
-        cfg.token
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    if let Some(token) = token {
-        return Ok(CalDavAuth::Bearer { token });
-    }
-    let Some(username) = cfg
-        .username
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-    else {
-        return Err(AgencyError::Delivery(
-            "actions.calendar needs username+password or a token".into(),
-        ));
-    };
-    let password = resolve_secret(
-        cfg.password.as_deref(),
-        cfg.password_env.as_deref(),
-        "actions.calendar.password",
-    )?;
-    Ok(CalDavAuth::Basic {
-        username: username.to_string(),
-        password,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::DateTime;
     use mimir_agency::RecordingNotifier;
     use mimir_memory::{FakeMemory, RetainDoc};
     use serde_json::json;
@@ -410,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn calendar_delivery_puts_a_vevent() {
+    async fn calendar_delivery_puts_a_vevent_and_records_the_event() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path_regex(r"^/cal/mimir-[0-9a-f]+\.ics$"))
@@ -418,6 +371,7 @@ mod tests {
             .and(header("if-none-match", "*"))
             .and(body_string_contains("BEGIN:VEVENT"))
             .and(body_string_contains("SUMMARY:Check in: Flight NZ123"))
+            .and(body_string_contains("LOCATION:Auckland Airport"))
             .and(body_string_contains("DTSTART:20261220T090000Z"))
             .respond_with(ResponseTemplate::new(201).insert_header("etag", "\"e1\""))
             .expect(1)
@@ -426,19 +380,88 @@ mod tests {
         let mut config = Config::default();
         config.actions.calendar.url = Some(format!("{}/cal/", server.uri()));
         config.actions.calendar.token = Some("cal-token".into());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let deliverer = SystemDeliverer::new(
+            Arc::new(RecordingNotifier::new()),
+            Arc::new(config),
+            Arc::new(FakeMemory::new()),
+            ledger.clone(),
+        );
         let starts = DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        deliverer_with(config)
-            .await
+        deliverer
             .deliver(&DeliverAction::CalendarEvent {
                 title: "Check in: Flight NZ123".into(),
                 starts_at: starts,
                 ends_at: starts + chrono::Duration::minutes(30),
                 description: "Bring passport".into(),
+                location: Some("Auckland Airport".into()),
             })
             .await
             .unwrap();
+        let events = ledger.events().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Check in: Flight NZ123");
+        assert_eq!(events[0].location.as_deref(), Some("Auckland Airport"));
+        assert!(
+            events[0]
+                .href
+                .as_deref()
+                .is_some_and(|href| href.ends_with(".ics")),
+            "{:?}",
+            events[0].href
+        );
+    }
+
+    #[tokio::test]
+    async fn calendar_delivery_without_caldav_stores_a_local_event() {
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let deliverer = SystemDeliverer::new(
+            Arc::new(RecordingNotifier::new()),
+            Arc::new(Config::default()),
+            Arc::new(FakeMemory::new()),
+            ledger.clone(),
+        );
+        let starts = DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        deliverer
+            .deliver(&DeliverAction::CalendarEvent {
+                title: "Flat viewing".into(),
+                starts_at: starts,
+                ends_at: starts + chrono::Duration::minutes(30),
+                description: String::new(),
+                location: Some("Lavender Hill, Clapham".into()),
+            })
+            .await
+            .unwrap();
+        let events = ledger.events().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].href.is_none());
+        assert_eq!(events[0].account, "mimir");
+    }
+
+    #[tokio::test]
+    async fn invalid_calendar_events_are_rejected_by_the_deliverer() {
+        let deliverer = deliverer_with(Config::default()).await;
+        let starts = DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let err = deliverer
+            .deliver(&DeliverAction::CalendarEvent {
+                title: "x".into(),
+                starts_at: starts,
+                ends_at: starts,
+                description: String::new(),
+                location: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("end must be after its start"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -474,20 +497,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("base_url"), "{err}");
-
-        let starts = DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let err = deliverer
-            .deliver(&DeliverAction::CalendarEvent {
-                title: "x".into(),
-                starts_at: starts,
-                ends_at: starts,
-                description: String::new(),
-            })
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("actions.calendar.url"), "{err}");
     }
 
     #[tokio::test]

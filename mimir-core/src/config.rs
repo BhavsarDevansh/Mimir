@@ -48,8 +48,44 @@ pub struct Config {
     pub actions: ActionsConfig,
     /// Email sense settings (Apple Mail local store).
     pub email: EmailConfig,
+    /// Maps: geocoding and travel-time lookups.
+    pub maps: MapsConfig,
     /// Optional path overrides (defaults are derived from the OS dirs).
     pub paths: PathsConfig,
+}
+
+/// Maps settings: a Nominatim-compatible geocoder and OSRM-compatible routing
+/// endpoints per travel mode. The defaults are keyless OpenStreetMap services,
+/// so `maps_lookup` works with no setup.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapsConfig {
+    /// Nominatim-compatible geocoder base URL.
+    pub geocode_url: String,
+    /// OSRM-compatible driving route endpoint (up to `/route/v1/driving`).
+    pub driving_url: String,
+    /// OSRM-compatible cycling route endpoint.
+    pub cycling_url: String,
+    /// OSRM-compatible walking route endpoint.
+    pub walking_url: String,
+    /// HTTP timeout for a maps request, in seconds.
+    pub timeout_secs: u64,
+    /// `User-Agent` sent to the maps services (their usage policies ask for
+    /// one that identifies the application).
+    pub user_agent: String,
+}
+
+impl Default for MapsConfig {
+    fn default() -> Self {
+        Self {
+            geocode_url: "https://nominatim.openstreetmap.org".into(),
+            driving_url: "https://routing.openstreetmap.de/routed-car/route/v1/driving".into(),
+            cycling_url: "https://routing.openstreetmap.de/routed-bike/route/v1/bike".into(),
+            walking_url: "https://routing.openstreetmap.de/routed-foot/route/v1/foot".into(),
+            timeout_secs: 15,
+            user_agent: "mimir/1.0 (local personal assistant)".into(),
+        }
+    }
 }
 
 /// Email sense settings for reading the local Apple Mail store.
@@ -102,6 +138,10 @@ pub struct ActionsConfig {
     /// Allow `autonomous` rules to perform consequential deliveries (Home
     /// Assistant calls, calendar writes) without approval. Off by default.
     pub allow_autonomous_side_effects: bool,
+    /// Consequential outcome kinds an `autonomous` rule may still perform
+    /// without approval (e.g. `["calendar_event"]`). Kinds: `calendar_event`,
+    /// `home_assistant`, `memory_forget`. Empty by default.
+    pub autonomous_outcomes: Vec<String>,
     /// Home Assistant REST API settings.
     pub home_assistant: HomeAssistantConfig,
     /// CalDAV write-back settings.
@@ -136,6 +176,10 @@ impl std::fmt::Debug for HomeAssistantConfig {
 pub struct CalendarActionConfig {
     /// CalDAV calendar collection URL that events are created in.
     pub url: Option<String>,
+    /// Account label Mimir-created events are stored under (default
+    /// `mimir`). Use the same label you pass to `mimir calendar sync --account`
+    /// so synced and created events merge into one record.
+    pub account: Option<String>,
     /// HTTP Basic username.
     pub username: Option<String>,
     /// HTTP Basic password. Prefer `password_env`.
@@ -146,6 +190,26 @@ pub struct CalendarActionConfig {
     pub token: Option<String>,
     /// Name of an environment variable holding the bearer token.
     pub token_env: Option<String>,
+}
+
+impl CalendarActionConfig {
+    /// The account label events created by Mimir are stored under.
+    pub fn account_label(&self) -> String {
+        self.account
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or("mimir")
+            .to_string()
+    }
+
+    /// Whether a CalDAV write-back target is configured.
+    pub fn is_configured(&self) -> bool {
+        self.url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|url| !url.is_empty())
+    }
 }
 
 impl std::fmt::Debug for CalendarActionConfig {
@@ -465,13 +529,26 @@ notifications = "system"
 [actions]
 # drafts_dir = "…"                # email drafts (default: <data_dir>/drafts)
 # allow_autonomous_side_effects = false  # autonomous rules may call HA/CalDAV without approval
+# autonomous_outcomes = ["calendar_event"]  # consequential kinds autonomous rules may still run
 [actions.home_assistant]
 # base_url = "http://homeassistant.local:8123"
 # token_env = "HOME_ASSISTANT_TOKEN"   # or token = "…"
 [actions.calendar]
+# CalDAV write-back: events Mimir creates are also written to this calendar
 # url = "https://caldav.example.com/cal/"
+# account = "mimir"                    # label to store created events under
 # username = "you@example.com"
 # password_env = "CALDAV_PW"           # or token_env = "CALDAV_TOKEN"
+
+[maps]
+# Geocoding and travel times for `maps_lookup`. Defaults are keyless
+# OpenStreetMap services (Nominatim + OSRM); point these at any
+# Nominatim/OSRM-compatible provider to change that.
+# geocode_url = "https://nominatim.openstreetmap.org"
+# driving_url = "https://routing.openstreetmap.de/routed-car/route/v1/driving"
+# cycling_url = "https://routing.openstreetmap.de/routed-bike/route/v1/bike"
+# walking_url = "https://routing.openstreetmap.de/routed-foot/route/v1/foot"
+# timeout_secs = 15
 
 [email]
 # Apple Mail local store (macOS; the process needs Full Disk Access)

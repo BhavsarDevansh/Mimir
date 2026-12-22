@@ -2,6 +2,7 @@
 //! Mimir: a local proactive agent daemon and CLI.
 
 mod calendar_import;
+mod calendar_write;
 mod cli;
 mod client;
 mod commands;

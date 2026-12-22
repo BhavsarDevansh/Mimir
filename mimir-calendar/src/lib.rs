@@ -40,6 +40,10 @@ pub enum CalendarError {
     /// The server rejected the credentials (HTTP 401).
     #[error("calendar authentication failed")]
     NotAuthenticated,
+    /// The server refused a conditional write (HTTP 412). For a create with
+    /// `If-None-Match: *` this means a resource already exists at that href.
+    #[error("calendar precondition failed (resource already exists or changed)")]
+    PreconditionFailed,
     /// Any other server or protocol failure.
     #[error("calendar request failed: {0}")]
     Other(String),

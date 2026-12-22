@@ -1,6 +1,6 @@
-//! The builtin tools: time, weather, and the in-crate memory tools (recall,
-//! reflect, remember). `memory_forget` is registered by the binary because a
-//! forget proposal is queued in the ledger for the user's approval.
+//! The builtin tools: time, weather, maps, and the in-crate memory tools
+//! (recall, reflect, remember). `memory_forget` is registered by the binary
+//! because a forget proposal is queued in the ledger for the user's approval.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +25,8 @@ pub const TOOL_MEMORY_FORGET: &str = "memory_forget";
 pub const TOOL_GET_CURRENT_TIME: &str = "get_current_time";
 /// Tool name: weather for a location.
 pub const TOOL_GET_WEATHER: &str = "get_weather";
+/// Tool name: geocode a place or estimate a journey (see [`crate::maps`]).
+pub use crate::maps::TOOL_MAPS_LOOKUP;
 
 /// Document-id prefixes that Mimir itself owns; the model may not overwrite
 /// them through `memory_remember` (calendar sync and feedback records manage
@@ -78,7 +80,7 @@ impl GetWeatherTool {
     }
 }
 
-fn encode_path_segment(input: &str) -> String {
+pub(crate) fn encode_path_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         match byte {
@@ -385,12 +387,20 @@ impl Tool for MemoryRememberTool {
     }
 }
 
-/// The default tool registry: time, weather, and the memory tools.
+/// The default tool registry: time, weather, maps, and the memory tools.
+///
+/// The maps tool is built from the default [`MapsConfig`](crate::config::MapsConfig);
+/// the binary re-registers it with the configured endpoints.
 pub fn default_registry(memory: Arc<dyn Memory>) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(GetCurrentTimeTool));
     if let Ok(weather) = GetWeatherTool::new() {
         registry.register(Arc::new(weather));
+    }
+    if let Ok(maps) =
+        crate::maps::MapsLookupTool::from_config(&crate::config::MapsConfig::default())
+    {
+        registry.register(Arc::new(maps));
     }
     registry.register(Arc::new(MemoryRecallTool::new(Arc::clone(&memory))));
     registry.register(Arc::new(MemoryReflectTool::new(Arc::clone(&memory))));

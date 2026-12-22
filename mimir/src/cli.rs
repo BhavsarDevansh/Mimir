@@ -411,6 +411,33 @@ pub enum RemindersCommand {
 /// `mimir calendar` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum CalendarCommand {
+    /// Add an event to Mimir's calendar (and to the CalDAV calendar when
+    /// `[actions.calendar]` is configured).
+    Add {
+        /// Event title.
+        title: String,
+        /// Start time in RFC 3339 (UTC or with an offset).
+        #[arg(long)]
+        at: Option<String>,
+        /// Start time as a delay from now, e.g. '2h' or '3d' (instead of --at).
+        #[arg(long = "in")]
+        in_delay: Option<String>,
+        /// Event length, e.g. '30m' or '1h 30m' (default 1h).
+        #[arg(long)]
+        duration: Option<String>,
+        /// End time in RFC 3339 (instead of --duration).
+        #[arg(long)]
+        ends_at: Option<String>,
+        /// Where the event is.
+        #[arg(long)]
+        location: Option<String>,
+        /// Extra notes for the event.
+        #[arg(long)]
+        description: Option<String>,
+        /// Print the created event as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Sync a CalDAV calendar into the daemon, incrementally via a stored
     /// sync token.
     Sync {

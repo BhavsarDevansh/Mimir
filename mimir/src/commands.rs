@@ -27,6 +27,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::calendar_import::events_from_ical;
+use crate::calendar_write::CalendarWriter;
 use crate::cli::{
     CalendarCommand, Cli, Commands, EmailCommand, HooksCommand, MemoryCommand, RemindersCommand,
     RulesCommand,
@@ -34,8 +35,9 @@ use crate::cli::{
 use crate::client::DaemonClient;
 use crate::harness_runner::HarnessRunner;
 use crate::tools::{
-    CalendarSearchTool, CreateReminderTool, EmailSearchTool, ProposeForgetTool,
-    TOOL_CALENDAR_SEARCH, TOOL_CREATE_REMINDER, TOOL_EMAIL_SEARCH,
+    CalendarSearchTool, CreateCalendarEventTool, CreateReminderTool, EmailSearchTool,
+    ProposeForgetTool, TOOL_CALENDAR_SEARCH, TOOL_CREATE_CALENDAR_EVENT, TOOL_CREATE_REMINDER,
+    TOOL_EMAIL_SEARCH,
 };
 
 /// The Hindsight webhook events Mimir subscribes to when registering.
@@ -145,12 +147,22 @@ async fn build_harness(
     // opt-in because it can take minutes; memory_forget is safe to include
     // because it only queues a forget proposal for approval) plus the
     // ledger-backed calendar search, reminder, and forget-proposal tools.
-    let mut full = default_registry(memory);
+    let mut full = default_registry(memory.clone());
+    // Re-register maps with the configured endpoints (defaults otherwise).
+    if let Ok(maps) = mimir_core::maps::MapsLookupTool::from_config(&config.maps) {
+        full.register(Arc::new(maps));
+    }
     let ledger = Ledger::open(&config.ledger_path())
         .await
         .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
     full.register(Arc::new(CalendarSearchTool::new(ledger.clone())));
     full.register(Arc::new(CreateReminderTool::new(ledger.clone())));
+    let writer = Arc::new(CalendarWriter::new(
+        Arc::new(config.clone()),
+        ledger.clone(),
+        memory,
+    ));
+    full.register(Arc::new(CreateCalendarEventTool::new(writer)));
     full.register(Arc::new(ProposeForgetTool::new(ledger)));
     let mail_root = config.email.resolved_mail_root();
     let email_search_enabled = mail_root.is_some();
@@ -158,6 +170,7 @@ async fn build_harness(
     let mut names = default_tool_names();
     names.push(TOOL_CALENDAR_SEARCH.to_string());
     names.push(TOOL_CREATE_REMINDER.to_string());
+    names.push(TOOL_CREATE_CALENDAR_EVENT.to_string());
     if email_search_enabled {
         names.push(TOOL_EMAIL_SEARCH.to_string());
     }
@@ -966,6 +979,19 @@ async fn cmd_rules(config_arg: Option<&PathBuf>, command: Option<RulesCommand>) 
                         DeliverAction::CreateReminder { title, due_at, .. } => {
                             format!("create_reminder \"{title}\" due {}", due_at.to_rfc3339())
                         }
+                        DeliverAction::CalendarEvent {
+                            title,
+                            starts_at,
+                            location,
+                            ..
+                        } => format!(
+                            "create_calendar_event \"{title}\" at {}{}",
+                            starts_at.to_rfc3339(),
+                            location
+                                .as_deref()
+                                .map(|place| format!(" ({place})"))
+                                .unwrap_or_default()
+                        ),
                         other => other.kind().to_string(),
                     };
                     println!("  proposal: {summary}");
@@ -1423,6 +1449,81 @@ fn build_caldav_auth(
 
 async fn cmd_calendar(config_arg: Option<&PathBuf>, command: CalendarCommand) -> Result<()> {
     match command {
+        CalendarCommand::Add {
+            title,
+            at,
+            in_delay,
+            duration,
+            ends_at,
+            location,
+            description,
+            json,
+        } => {
+            let (config, _) = load_config(config_arg)?;
+            let now = Utc::now();
+            let starts_at = match (at, in_delay) {
+                (Some(raw), None) => raw,
+                (None, Some(delay)) => {
+                    let parsed = mimir_agency::parse_duration(&delay)
+                        .map_err(|e| anyhow::anyhow!("invalid --in: {e}"))?;
+                    let delta = chrono::TimeDelta::from_std(parsed)
+                        .map_err(|e| anyhow::anyhow!("invalid --in: {e}"))?;
+                    (now + delta).to_rfc3339()
+                }
+                (Some(_), Some(_)) => bail!("give either --at or --in, not both"),
+                (None, None) => bail!("give a start time with --at (RFC 3339) or --in (e.g. 2h)"),
+            };
+            let mut args = json!({ "title": title, "starts_at": starts_at });
+            if let Some(duration) = duration {
+                args["duration"] = json!(duration);
+            }
+            if let Some(ends_at) = ends_at {
+                args["ends_at"] = json!(ends_at);
+            }
+            if let Some(location) = location {
+                args["location"] = json!(location);
+            }
+            if let Some(description) = description {
+                args["description"] = json!(description);
+            }
+            let draft = crate::tools::parse_calendar_event_fields(&args, now)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let memory = memory_from_config(&config)?;
+            let ledger = Ledger::open(&config.ledger_path())
+                .await
+                .with_context(|| format!("opening ledger {}", config.ledger_path().display()))?;
+            let writer = CalendarWriter::new(Arc::new(config), ledger, memory);
+            let created = writer
+                .create(draft)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&created.event)?);
+            } else {
+                println!(
+                    "Event added: \"{}\" from {} to {}{}{}",
+                    created.event.title,
+                    created.event.starts_at.to_rfc3339(),
+                    created
+                        .event
+                        .ends_at
+                        .map(|ends| ends.to_rfc3339())
+                        .unwrap_or_default(),
+                    created
+                        .event
+                        .location
+                        .as_ref()
+                        .map(|place| format!(" @ {place}"))
+                        .unwrap_or_default(),
+                    if created.pushed_to_caldav {
+                        " (written to your CalDAV calendar)"
+                    } else {
+                        " (saved in Mimir's calendar)"
+                    }
+                );
+            }
+            Ok(())
+        }
         CalendarCommand::Sync {
             url,
             account,
@@ -1851,6 +1952,27 @@ async fn cmd_doctor(config_arg: Option<&PathBuf>, json: bool) -> Result<()> {
                         format!("{} readable ({indexed})", root.display()),
                     ));
                 }
+            }
+        }
+        let calendar_cfg = &config.actions.calendar;
+        if !calendar_cfg.is_configured() {
+            checks.push((
+                "calendar".into(),
+                true,
+                "local calendar only — events Mimir creates live in its ledger; set [actions.calendar] to also write them to CalDAV".into(),
+            ));
+        } else {
+            match crate::calendar_write::calendar_auth(calendar_cfg) {
+                Ok(_) => checks.push((
+                    "calendar".into(),
+                    true,
+                    format!(
+                        "CalDAV write-back to {} (account {})",
+                        calendar_cfg.url.as_deref().unwrap_or_default().trim(),
+                        calendar_cfg.account_label()
+                    ),
+                )),
+                Err(e) => checks.push(("calendar".into(), false, e.to_string())),
             }
         }
     }

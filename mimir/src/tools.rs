@@ -1,12 +1,15 @@
 //! Binary-level typed tools backed by Mimir's own state (the ledger).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::calendar_write::CalendarWriter;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use mimir_agency::reminder::MAX_REMINDER_HORIZON_DAYS;
 use mimir_agency::{
-    AgencyError, Approval, ApprovalStatus, DeliverAction, Ledger, Reminder, parse_duration,
+    AgencyError, Approval, ApprovalStatus, DeliverAction, Ledger, NewCalendarEvent, Reminder,
+    parse_duration,
 };
 use mimir_core::tools::builtins::TOOL_MEMORY_FORGET;
 use mimir_core::tools::{Tool, ToolError};
@@ -19,6 +22,8 @@ pub const TOOL_CALENDAR_SEARCH: &str = "calendar_search";
 pub const TOOL_CREATE_REMINDER: &str = "create_reminder";
 /// Tool name: search the local email archive.
 pub const TOOL_EMAIL_SEARCH: &str = "email_search";
+/// Tool name: add an event to the calendar.
+pub const TOOL_CREATE_CALENDAR_EVENT: &str = "create_calendar_event";
 
 /// Maximum length of a forget-proposal document id or reason.
 const MAX_FORGET_ID_CHARS: usize = 200;
@@ -329,6 +334,187 @@ impl Tool for ProposedCreateReminderTool {
             "Reminder proposal recorded: \"{}\" due {}. It will be created according to this rule's policy (automatically for an autonomous rule, or after the user approves it for a managed rule).",
             reminder.title,
             reminder.due_at.to_rfc3339()
+        ))
+    }
+}
+
+/// Adds an event to the user's calendar (Mimir's ledger calendar, plus the
+/// configured CalDAV calendar when one is connected).
+pub struct CreateCalendarEventTool {
+    writer: Arc<CalendarWriter>,
+}
+
+impl CreateCalendarEventTool {
+    /// Build the tool over the shared calendar writer.
+    pub fn new(writer: Arc<CalendarWriter>) -> Self {
+        Self { writer }
+    }
+}
+
+const CALENDAR_EVENT_TOOL_DESCRIPTION: &str = "Add an event to the user's calendar. Give a `title` and `starts_at` (RFC 3339, UTC or with an offset); set `ends_at` or `duration` (default 1h), and add `location` and `description` when known. The event is stored in Mimir's calendar (searchable, and fires event rules) and written to the user's external calendar when one is connected.";
+
+/// Default event length when the caller gives neither `ends_at` nor `duration`.
+const DEFAULT_EVENT_DURATION_MINUTES: i64 = 60;
+
+fn calendar_event_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": { "type": "string", "description": "Event title (one line, e.g. 'Flat viewing')." },
+            "starts_at": { "type": "string", "description": "Start time in RFC 3339 (UTC or with offset)." },
+            "ends_at": { "type": "string", "description": "End time in RFC 3339. Use either ends_at or duration." },
+            "duration": { "type": "string", "description": "Event length such as '30m' or '1h 30m' (default '1h')." },
+            "location": { "type": "string", "description": "Where the event is (address or place)." },
+            "description": { "type": "string", "description": "Optional details or notes for the event." }
+        },
+        "required": ["title", "starts_at"],
+        "additionalProperties": false
+    })
+}
+
+/// Parse and validate the `create_calendar_event` arguments (shared by the
+/// direct chat tool and the proposal tool used inside rule runs).
+pub(crate) fn parse_calendar_event_fields(
+    args: &Value,
+    now: DateTime<Utc>,
+) -> Result<NewCalendarEvent, ToolError> {
+    let title = required_text(args, "title")?;
+    let starts_at = DateTime::parse_from_rfc3339(required_text(args, "starts_at")?)
+        .map_err(|e| ToolError::InvalidArgs(format!("invalid `starts_at`: {e}")))?
+        .with_timezone(&Utc);
+    let ends_raw = args
+        .get("ends_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let duration_raw = args
+        .get("duration")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let ends_at = match (ends_raw, duration_raw) {
+        (Some(_), Some(_)) => {
+            return Err(ToolError::InvalidArgs(
+                "provide either `ends_at` or `duration`, not both".into(),
+            ));
+        }
+        (Some(raw), None) => DateTime::parse_from_rfc3339(raw)
+            .map_err(|e| ToolError::InvalidArgs(format!("invalid `ends_at`: {e}")))?
+            .with_timezone(&Utc),
+        (None, Some(raw)) => {
+            let duration = parse_duration(raw)
+                .map_err(|e| ToolError::InvalidArgs(format!("invalid `duration`: {e}")))?;
+            let delta = TimeDelta::from_std(duration)
+                .map_err(|e| ToolError::InvalidArgs(format!("invalid `duration`: {e}")))?;
+            starts_at + delta
+        }
+        (None, None) => starts_at + TimeDelta::minutes(DEFAULT_EVENT_DURATION_MINUTES),
+    };
+    let location = args.get("location").and_then(Value::as_str);
+    let description = args.get("description").and_then(Value::as_str);
+    NewCalendarEvent::new(title, starts_at, ends_at, location, description, now).map_err(
+        |e| match e {
+            AgencyError::InvalidInput(message) => ToolError::InvalidArgs(message),
+            other => ToolError::Failed(other.to_string()),
+        },
+    )
+}
+
+#[async_trait]
+impl Tool for CreateCalendarEventTool {
+    fn name(&self) -> &str {
+        TOOL_CREATE_CALENDAR_EVENT
+    }
+
+    fn description(&self) -> &str {
+        CALENDAR_EVENT_TOOL_DESCRIPTION
+    }
+
+    fn parameters(&self) -> Value {
+        calendar_event_parameters()
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let now = Utc::now();
+        let draft = parse_calendar_event_fields(&args, now)?;
+        let title = draft.title.clone();
+        let starts_at = draft.starts_at;
+        let ends_at = draft.ends_at;
+        let created = self
+            .writer
+            .create(draft)
+            .await
+            .map_err(|e| ToolError::Failed(e.to_string()))?;
+        let where_saved = if created.pushed_to_caldav {
+            "written to your connected calendar"
+        } else {
+            "saved in Mimir's calendar (no external calendar is connected yet)"
+        };
+        Ok(format!(
+            "Calendar event created: \"{title}\" from {} to {} (id {}), {where_saved}.",
+            starts_at.to_rfc3339(),
+            ends_at.to_rfc3339(),
+            created.event.id
+        ))
+    }
+}
+
+/// Records `create_calendar_event` calls as typed proposals instead of writing
+/// them. Used inside rule agent runs so the engine routes the proposal through
+/// the rule's policy.
+pub struct ProposedCreateCalendarEventTool {
+    proposals: std::sync::Arc<std::sync::Mutex<Vec<DeliverAction>>>,
+    rule_name: String,
+}
+
+impl ProposedCreateCalendarEventTool {
+    /// Build the proposal tool over a shared proposal buffer for `rule_name`.
+    pub fn new(
+        proposals: std::sync::Arc<std::sync::Mutex<Vec<DeliverAction>>>,
+        rule_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            proposals,
+            rule_name: rule_name.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ProposedCreateCalendarEventTool {
+    fn name(&self) -> &str {
+        TOOL_CREATE_CALENDAR_EVENT
+    }
+
+    fn description(&self) -> &str {
+        CALENDAR_EVENT_TOOL_DESCRIPTION
+    }
+
+    fn parameters(&self) -> Value {
+        calendar_event_parameters()
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let now = Utc::now();
+        let draft = parse_calendar_event_fields(&args, now)?;
+        let title = draft.title.clone();
+        let starts_at = draft.starts_at;
+        let ends_at = draft.ends_at;
+        self.proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(DeliverAction::CalendarEvent {
+                title: draft.title,
+                starts_at,
+                ends_at,
+                description: draft.description.unwrap_or_default(),
+                location: draft.location,
+            });
+        Ok(format!(
+            "Calendar event proposal recorded: \"{title}\" from {} to {}. It will be created according to the \"{}\" rule's policy (automatically for an autonomous rule, or after the user approves it for a managed rule).",
+            starts_at.to_rfc3339(),
+            ends_at.to_rfc3339(),
+            self.rule_name
         ))
     }
 }
@@ -851,6 +1037,145 @@ mod tests {
         // Invalid arguments do not record a proposal.
         let err = tool
             .call(json!({"title": "x", "in": "0s"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArgs(_)));
+        assert_eq!(proposals.lock().unwrap().len(), 1);
+    }
+
+    async fn calendar_writer_async() -> (
+        CalendarWriter,
+        Ledger,
+        std::sync::Arc<mimir_memory::FakeMemory>,
+    ) {
+        let memory = std::sync::Arc::new(mimir_memory::FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let writer = CalendarWriter::new(
+            std::sync::Arc::new(mimir_core::config::Config::default()),
+            ledger.clone(),
+            memory.clone(),
+        );
+        (writer, ledger, memory)
+    }
+
+    #[tokio::test]
+    async fn create_calendar_event_tool_creates_an_event_with_a_default_duration() {
+        let (writer, ledger, memory) = calendar_writer_async().await;
+        let tool = CreateCalendarEventTool::new(std::sync::Arc::new(writer));
+        let out = tool
+            .call(json!({
+                "title": "Flat viewing",
+                "starts_at": "2026-12-22T17:00:00Z",
+                "location": "Lavender Hill, Clapham",
+                "description": "Ask about the boiler"
+            }))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("Calendar event created: \"Flat viewing\""),
+            "{out}"
+        );
+        assert!(
+            out.contains("from 2026-12-22T17:00:00+00:00 to 2026-12-22T18:00:00+00:00"),
+            "{out}"
+        );
+        assert!(out.contains("saved in Mimir's calendar"), "{out}");
+        let events = ledger.events().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Flat viewing");
+        assert_eq!(
+            events[0].location.as_deref(),
+            Some("Lavender Hill, Clapham")
+        );
+        assert_eq!(
+            events[0].starts_at.to_rfc3339(),
+            "2026-12-22T17:00:00+00:00"
+        );
+        assert_eq!(
+            events[0].ends_at.map(|t| t.to_rfc3339()),
+            Some("2026-12-22T18:00:00+00:00".to_string())
+        );
+        assert_eq!(memory.document_count(), 1);
+
+        // An explicit duration and an explicit end time both work.
+        let out = tool
+            .call(json!({
+                "title": "Coffee",
+                "starts_at": "2026-12-22T17:00:00Z",
+                "duration": "45m"
+            }))
+            .await
+            .unwrap();
+        assert!(out.contains("to 2026-12-22T17:45:00+00:00"), "{out}");
+        let out = tool
+            .call(json!({
+                "title": "Viewing",
+                "starts_at": "2026-12-22T17:00:00Z",
+                "ends_at": "2026-12-22T17:20:00Z"
+            }))
+            .await
+            .unwrap();
+        assert!(out.contains("to 2026-12-22T17:20:00+00:00"), "{out}");
+        assert_eq!(ledger.events().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn create_calendar_event_tool_rejects_bad_arguments() {
+        let (writer, ledger, _) = calendar_writer_async().await;
+        let tool = CreateCalendarEventTool::new(std::sync::Arc::new(writer));
+        for bad in [
+            json!({}),
+            json!({"title": "x"}),
+            json!({"title": "x", "starts_at": "tomorrow"}),
+            json!({"title": "x", "starts_at": "2026-12-22T17:00:00Z", "ends_at": "2026-12-22T16:00:00Z"}),
+            json!({"title": "x", "starts_at": "2026-12-22T17:00:00Z", "duration": "30m", "ends_at": "2026-12-22T17:30:00Z"}),
+            json!({"title": "x", "starts_at": "2026-12-22T17:00:00Z", "duration": "31d"}),
+        ] {
+            let err = tool.call(bad.clone()).await.unwrap_err();
+            assert!(matches!(err, ToolError::InvalidArgs(_)), "{bad}: {err:?}");
+        }
+        assert!(ledger.events().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn proposed_create_calendar_event_records_a_typed_proposal_instead_of_creating() {
+        let proposals = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tool = ProposedCreateCalendarEventTool::new(proposals.clone(), "email.tickets");
+        let out = tool
+            .call(json!({
+                "title": "Flat viewing",
+                "starts_at": "2026-12-22T17:00:00Z",
+                "duration": "30m",
+                "location": "Lavender Hill, Clapham"
+            }))
+            .await
+            .unwrap();
+        assert!(out.contains("Calendar event proposal recorded"), "{out}");
+        assert!(out.contains("\"email.tickets\" rule"), "{out}");
+        let recorded = {
+            let guard = proposals.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            guard.clone()
+        };
+        match &recorded[0] {
+            DeliverAction::CalendarEvent {
+                title,
+                starts_at,
+                ends_at,
+                location,
+                description,
+            } => {
+                assert_eq!(title, "Flat viewing");
+                assert_eq!(starts_at.to_rfc3339(), "2026-12-22T17:00:00+00:00");
+                assert_eq!(ends_at.to_rfc3339(), "2026-12-22T17:30:00+00:00");
+                assert_eq!(location.as_deref(), Some("Lavender Hill, Clapham"));
+                assert!(description.is_empty());
+            }
+            other => panic!("expected calendar_event proposal, got {other:?}"),
+        }
+        // Invalid arguments do not record a proposal.
+        let err = tool
+            .call(json!({"title": "x", "starts_at": "2026-12-22T17:00:00Z", "duration": "0m"}))
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));

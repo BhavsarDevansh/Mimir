@@ -170,7 +170,7 @@ The deterministic score is `0.3 + 0.4*urgency + 0.2*evidence + 0.1*has_mental_mo
 Policy order: cooldown → mode → `min_score` → quiet hours.
 
 - `managed` (default) — the draft goes to the inbox (`mimir inbox`); nothing is delivered until approved.
-- `autonomous` — safe outcomes (notifications, email draft files) are delivered immediately and the outcome is retained as feedback. **Consequential** deliveries (Home Assistant calls, calendar writes) are routed through the inbox like `managed` unless `[actions] allow_autonomous_side_effects = true` is set explicitly. Inside `quiet_hours` (local time, window may cross midnight) an autonomous rule is downgraded to `managed`.
+- `autonomous` — safe outcomes (notifications, email draft files, internal reminders) are delivered immediately and the outcome is retained as feedback. **Consequential** deliveries (Home Assistant calls, calendar writes, memory forgets) are routed through the inbox like `managed` unless `[actions] allow_autonomous_side_effects = true` is set explicitly, or that outcome kind is listed in `[actions] autonomous_outcomes` (e.g. `["calendar_event"]` lets autonomous rules add calendar events without asking). Inside `quiet_hours` (local time, window may cross midnight) an autonomous rule is downgraded to `managed`.
 - `prohibited` — record the decision and do nothing.
 
 Legacy mode names from earlier versions still parse: `suggest` → `managed`, `notify` → `autonomous`, `ignore` → `prohibited`.
@@ -190,9 +190,9 @@ The adjustment is recomputed on every evaluation from the last five decisions, s
 
 ### `type = "agent_run"`
 
-Runs the bounded harness with the rendered `goal`, the gathered evidence, context packs and mental model as context, and only the tools named in `tools` (empty = the default tool set). The default tool set is `memory_recall`, `memory_remember`, `memory_forget`, `get_current_time`, `get_weather`, `calendar_search` (a typed Rust tool over Mimir's calendar ledger: `from`/`to` RFC 3339, optional `query`, `limit`), `create_reminder` (schedules an internal reminder from a `title` plus either `due_at` RFC 3339 or `in` duration such as `3d`, optional `notes` and `source_document`), and — when `[email] mail_root` is configured — `email_search` (searches received mail in the local Apple Mail store by `query` words, `from`, `subject`, `since`, `until`, `limit`). Remembers and updates are automatic: `memory_remember` writes immediately and replaces a document when given an existing `document_id` (it refuses Mimir-managed ids `mimir:calendar:…` and `mimir:feedback:…`). Forgets are inboxed: `memory_forget` takes a `document_id` and a `reason` and only queues an approval (`deliver=memory_forget`); the document is deleted when you approve it and untouched if you reject it. `memory_reflect` is slow and opt-in (name it in `tools`); `memory_recall` uses the fast low-budget retrieval unless the rule sets `evidence.budget`.
+Runs the bounded harness with the rendered `goal`, the gathered evidence, context packs and mental model as context, and only the tools named in `tools` (empty = the default tool set). The default tool set is `memory_recall`, `memory_remember`, `memory_forget`, `get_current_time`, `get_weather`, `maps_lookup` (geocode a `place`, or estimate a journey from `from` to `to` with optional `mode` `walk`/`cycle`/`drive` and `arrive_by`/`depart_at` RFC 3339 times, returning distance, travel time and a leave-by time), `calendar_search` (a typed Rust tool over Mimir's calendar ledger: `from`/`to` RFC 3339, optional `query`, `limit`), `create_calendar_event` (adds an event from a `title` and `starts_at` RFC 3339, optional `ends_at` or `duration`, `location`, `description`), `create_reminder` (schedules an internal reminder from a `title` plus either `due_at` RFC 3339 or `in` duration such as `3d`, optional `notes` and `source_document`), and — when `[email] mail_root` is configured — `email_search` (searches received mail in the local Apple Mail store by `query` words, `from`, `subject`, `since`, `until`, `limit`). Remembers and updates are automatic: `memory_remember` writes immediately and replaces a document when given an existing `document_id` (it refuses Mimir-managed ids `mimir:calendar:…` and `mimir:feedback:…`). Forgets are inboxed: `memory_forget` takes a `document_id` and a `reason` and only queues an approval (`deliver=memory_forget`); the document is deleted when you approve it and untouched if you reject it. `memory_reflect` is slow and opt-in (name it in `tools`); `memory_recall` uses the fast low-budget retrieval unless the rule sets `evidence.budget`.
 
-**Structured proposals.** Inside a rule's agent run, `create_reminder` does not create the reminder directly: the harness returns it as a typed proposal and the engine routes it through the rule's policy. An `autonomous` rule creates safe proposals (internal reminders) automatically through the outbox; a `managed` rule queues each proposal as its own inbox approval (`Create reminder: <title>`, `deliver=create_reminder`), and approving it creates the reminder (a reminder whose due time passed while you were deciding is still created as pending and fires on the next tick). In `mimir run`/`mimir chat` the tool creates reminders immediately because you are interacting directly.
+**Structured proposals.** Inside a rule's agent run, `create_reminder` and `create_calendar_event` do not act directly: the harness returns them as typed proposals and the engine routes them through the rule's policy. An `autonomous` rule creates safe proposals (internal reminders) automatically through the outbox; a calendar-event proposal is consequential, so it runs only when `[actions] autonomous_outcomes` includes `calendar_event` (or `allow_autonomous_side_effects = true`) and otherwise waits in the inbox. A `managed` rule queues each proposal as its own inbox approval (`Create reminder: <title>` or `Create calendar event: <title>`, with the concrete action as `deliver`), and approving it executes it (a reminder whose due time passed while you were deciding is still created as pending and fires on the next tick). In `mimir run`/`mimir chat` the tools create reminders and calendar events immediately because you are interacting directly.
 
 - `max_turns` overrides the harness round budget.
 - `max_seconds` overrides the wall-clock budget.
@@ -246,7 +246,7 @@ data = { title = "{{draft_title}}", message = "{{draft_body}}" }
 
 ### `type = "calendar_event"`
 
-Creates an event in your CalDAV calendar via `PUT` (`If-None-Match: *`, so a new resource per delivery). Configure `[actions.calendar]` (`url`, plus `username`/`password_env` or `token_env`) in the config.
+Creates an event in Mimir's calendar (the ledger) — which makes it visible to `calendar_search`, `mimir events`, `event_upcoming` rules and the `calendar_window` context pack, and retains it in Hindsight as a calendar document — and, when `[actions.calendar]` is configured (`url`, plus `username`/`password_env` or `token_env`), also `PUT`s it to that CalDAV calendar. The event key is derived from the account and the event's fields, so a retried delivery updates one event instead of duplicating it. Events are validated (title ≤ 200 characters on one line, duration ≤ 30 days, start ≤ 5 years ahead); an invalid event fails the delivery with a clear reason.
 
 | Field | Meaning |
 |---|---|
@@ -255,6 +255,7 @@ Creates an event in your CalDAV calendar via `PUT` (`If-None-Match: *`, so a new
 | `offset` | Signed offset from the trigger's anchor instant (an event's start time, a timer's slot, a reminder's due time, else now), e.g. `-24h`. Set either `start` or `offset`, not both. |
 | `duration` | Event length (default `30m`). |
 | `description` | Description template (default: the draft body). |
+| `location` | Location template (optional), e.g. `{{location}}` or a fixed venue. |
 
 ```toml
 [deliver]
@@ -263,6 +264,7 @@ title = "Check in: {{title}}"
 offset = "-24h"
 duration = "30m"
 description = "{{draft_body}}"
+location = "{{location}}"
 ```
 
 ## Template variables
@@ -288,7 +290,7 @@ mimir rules test timer.morning --no-agent
 mimir rules test flight.prep --trigger trigger.json
 ```
 
-Timer rules use the current time as their slot when `--trigger` is omitted; other rules need a trigger JSON file (same shape as `mimir trigger`, or `-` for stdin). `--no-agent` skips the LLM and reports the rendered goal; `--json` prints the full report (`outcome`, `score`, `reason`, `evidence`, `context`, `title`, `body`, `deliver`, `proposals`). Outcomes are `would_manage`, `would_autonomous` (or `would_manage` when a consequential delivery or proposal needs approval), `prohibited`, `skipped_cooldown`, `disabled`, `not_matched`, or `failed`. Proposals the agent would make are listed, e.g. `proposal: create_reminder "Check visa" due …`.
+Timer rules use the current time as their slot when `--trigger` is omitted; other rules need a trigger JSON file (same shape as `mimir trigger`, or `-` for stdin). `--no-agent` skips the LLM and reports the rendered goal; `--json` prints the full report (`outcome`, `score`, `reason`, `evidence`, `context`, `title`, `body`, `deliver`, `proposals`). Outcomes are `would_manage`, `would_autonomous` (or `would_manage` when a consequential delivery or proposal needs approval), `prohibited`, `skipped_cooldown`, `disabled`, `not_matched`, or `failed`. Proposals the agent would make are listed, e.g. `proposal: create_reminder "Check visa" due …` or `proposal: create_calendar_event "Flat viewing" at … (Lavender Hill, Clapham)`.
 
 Ready-to-copy rules live in `examples/rules/` in the repository.
 

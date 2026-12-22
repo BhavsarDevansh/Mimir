@@ -16,9 +16,11 @@ use mimir_core::tools::ToolRegistry;
 use mimir_core::tools::builtins::default_registry;
 use mimir_memory::Memory;
 
+use crate::calendar_write::CalendarWriter;
 use crate::tools::{
-    CalendarSearchTool, CreateReminderTool, EmailSearchTool, ProposeForgetTool,
-    ProposedCreateReminderTool, TOOL_CALENDAR_SEARCH, TOOL_CREATE_REMINDER, TOOL_EMAIL_SEARCH,
+    CalendarSearchTool, CreateCalendarEventTool, CreateReminderTool, EmailSearchTool,
+    ProposeForgetTool, ProposedCreateCalendarEventTool, ProposedCreateReminderTool,
+    TOOL_CALENDAR_SEARCH, TOOL_CREATE_CALENDAR_EVENT, TOOL_CREATE_REMINDER, TOOL_EMAIL_SEARCH,
 };
 
 /// Runs bounded agent harnesses for daemon-triggered rules.
@@ -39,9 +41,19 @@ impl HarnessRunner {
     ) -> Result<Self, AgencyError> {
         let llm = LlmClient::new(&config.llm)
             .map_err(|e| AgencyError::Agent(format!("LLM client init failed: {e}")))?;
-        let mut tools = default_registry(memory);
+        let mut tools = default_registry(Arc::clone(&memory));
+        // Re-register maps with the configured endpoints (defaults otherwise).
+        if let Ok(maps) = mimir_core::maps::MapsLookupTool::from_config(&config.maps) {
+            tools.register(Arc::new(maps));
+        }
         tools.register(Arc::new(CalendarSearchTool::new(ledger.clone())));
         tools.register(Arc::new(CreateReminderTool::new(ledger.clone())));
+        let writer = Arc::new(CalendarWriter::new(
+            Arc::new(config.clone()),
+            ledger.clone(),
+            memory,
+        ));
+        tools.register(Arc::new(CreateCalendarEventTool::new(writer)));
         tools.register(Arc::new(ProposeForgetTool::new(ledger)));
         let mail_root = config.email.resolved_mail_root();
         let email_search_enabled = mail_root.is_some();
@@ -72,6 +84,7 @@ impl AgentRunner for HarnessRunner {
             let mut names = default_tool_names();
             names.push(TOOL_CALENDAR_SEARCH.to_string());
             names.push(TOOL_CREATE_REMINDER.to_string());
+            names.push(TOOL_CREATE_CALENDAR_EVENT.to_string());
             if self.email_search_enabled {
                 names.push(TOOL_EMAIL_SEARCH.to_string());
             }
@@ -88,11 +101,18 @@ impl AgentRunner for HarnessRunner {
                 tool_names.join(", ")
             )));
         }
-        // Inside a rule run, reminder creation is a typed proposal: the engine
-        // routes it through the rule's policy instead of creating it directly.
+        // Inside a rule run, reminder and calendar-event creation are typed
+        // proposals: the engine routes them through the rule's policy instead
+        // of applying them directly.
         let proposals: Arc<Mutex<Vec<DeliverAction>>> = Arc::new(Mutex::new(Vec::new()));
         if subset.get(TOOL_CREATE_REMINDER).is_some() {
             subset.register(Arc::new(ProposedCreateReminderTool::new(
+                Arc::clone(&proposals),
+                request.rule_name.clone(),
+            )));
+        }
+        if subset.get(TOOL_CREATE_CALENDAR_EVENT).is_some() {
+            subset.register(Arc::new(ProposedCreateCalendarEventTool::new(
                 Arc::clone(&proposals),
                 request.rule_name.clone(),
             )));
@@ -353,6 +373,218 @@ mod tests {
         assert!(
             ledger.reminders(false, 10).await.unwrap().is_empty(),
             "a rule-run proposal must not create the reminder before policy"
+        );
+    }
+
+    #[tokio::test]
+    async fn rule_runs_turn_create_calendar_event_calls_into_proposals() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/default/banks/devansh/memories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true, "bank_id": "devansh", "items_count": 1,
+                "async": true, "operation_id": "op-retain"
+            })))
+            .mount(&server)
+            .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_mock = calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_req: &wiremock::Request| {
+                if calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "create_calendar_event",
+                                        "arguments": "{\"title\":\"Flat viewing\",\"starts_at\":\"2026-12-22T17:00:00Z\",\"duration\":\"30m\",\"location\":\"Lavender Hill, Clapham\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "I proposed a calendar event." }
+                        }]
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let mut config = Config::default();
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "test-key".into();
+        let memory: Arc<dyn Memory> = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let runner = HarnessRunner::from_config(&config, memory, ledger.clone()).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let trigger = Trigger::new(
+            TriggerKind::Connector,
+            "email.received:email:test",
+            now,
+            vec![],
+            TriggerPayload::EmailReceived(mimir_agency::EmailReceived {
+                email_id: "email:test:1".into(),
+                account: "gmail".into(),
+                folder: "Inbox".into(),
+                subject: "Viewing confirmation".into(),
+                from_email: "agent@example.com".into(),
+                from_name: Some("Agent".into()),
+                received_at: now,
+                snippet: "See you at 5pm".into(),
+            }),
+        );
+        let output = runner
+            .run(AgentRunRequest {
+                rule_name: "email.tickets".into(),
+                goal: "Add confirmed appointments to the calendar.".into(),
+                trigger,
+                evidence: vec![],
+                mental_model: None,
+                context: vec![],
+                tools: vec!["create_calendar_event".into()],
+                max_turns: Some(2),
+                max_seconds: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.text, "I proposed a calendar event.");
+        assert_eq!(output.proposals.len(), 1);
+        match &output.proposals[0] {
+            DeliverAction::CalendarEvent {
+                title,
+                location,
+                starts_at,
+                ends_at,
+                ..
+            } => {
+                assert_eq!(title, "Flat viewing");
+                assert_eq!(location.as_deref(), Some("Lavender Hill, Clapham"));
+                assert_eq!(starts_at.to_rfc3339(), "2026-12-22T17:00:00+00:00");
+                assert_eq!(ends_at.to_rfc3339(), "2026-12-22T17:30:00+00:00");
+            }
+            other => panic!("expected calendar_event proposal, got {other:?}"),
+        }
+        assert!(
+            ledger.events().await.unwrap().is_empty(),
+            "a rule-run proposal must not create the event before policy"
+        );
+    }
+
+    #[tokio::test]
+    async fn maps_tool_uses_the_configured_endpoints_inside_the_harness() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "lat": "51.4662098",
+                "lon": "-0.1520452",
+                "display_name": "Lavender Hill, Clapham Junction, London"
+            }])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_mock = calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_req: &wiremock::Request| {
+                if calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "maps_lookup",
+                                        "arguments": "{\"place\":\"Lavender Hill, Clapham\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "It is in Clapham Junction." }
+                        }]
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let mut config = Config::default();
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "test-key".into();
+        config.maps.geocode_url = server.uri();
+        let memory: Arc<dyn Memory> = Arc::new(FakeMemory::new());
+        let ledger = Ledger::open_in_memory().await.unwrap();
+        let runner = HarnessRunner::from_config(&config, memory, ledger).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let trigger = Trigger::new(
+            TriggerKind::Connector,
+            "event.upcoming:calendar:mimir:mimir-abc",
+            now,
+            vec![],
+            TriggerPayload::EventUpcoming(EventUpcoming {
+                event_id: "calendar:mimir:mimir-abc".into(),
+                title: "Flat viewing".into(),
+                starts_at: now,
+                ends_at: None,
+                location: Some("Lavender Hill, Clapham".into()),
+                event_kind: "appointment".into(),
+                attendees: vec![],
+                document_id: None,
+            }),
+        );
+        let output = runner
+            .run(AgentRunRequest {
+                rule_name: "test".into(),
+                goal: "Where is the viewing?".into(),
+                trigger,
+                evidence: vec![],
+                mental_model: None,
+                context: vec![],
+                tools: vec![],
+                max_turns: Some(3),
+                max_seconds: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.text, "It is in Clapham Junction.");
+        // The second LLM request carried the geocoder's answer back to the model.
+        let requests = server.received_requests().await.unwrap();
+        let chat_bodies: Vec<String> = requests
+            .iter()
+            .filter(|request| request.url.path() == "/chat/completions")
+            .map(|request| String::from_utf8_lossy(&request.body).to_string())
+            .collect();
+        assert_eq!(chat_bodies.len(), 2, "{chat_bodies:?}");
+        assert!(
+            chat_bodies[1].contains("51.4662") && chat_bodies[1].contains("Lavender Hill"),
+            "tool result missing from the second request: {}",
+            chat_bodies[1]
         );
     }
 }

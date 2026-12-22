@@ -38,14 +38,17 @@ The reactive side — `mimir run "…"` and `mimir chat` — runs the same bound
 
 ## What's next
 
-The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The full direction and deliberate limits live in `docs/roadmap.md`. No roadmap items are queued right now; new steps will be added here as they come up.
+The goal is a local daemon and CLI that remembers and acts — Hindsight owns memory, Mimir owns the senses, deterministic judgement, and hands. The full direction and deliberate limits live in `docs/roadmap.md`. Next up:
+
+- Travel-aware nudges: when an appointment has a location, use `maps_lookup` to compute the journey and schedule a leave-by reminder before it.
+- Daemon-side CalDAV sync: read the external calendar back automatically and backfill locally created events, so an appointment added in chat reaches your phone without a manual `mimir calendar sync`.
 
 ## Workspace
 
 | Crate | Role |
 |---|---|
 | `mimir` | The binary: CLI and daemon (HTTP API on loopback, webhook receiver, scheduler, worker). |
-| `mimir-core` | Config, OpenAI-compatible LLM client, bounded agent harness, tool registry (`memory_recall`, `memory_reflect`, `memory_remember`, `get_current_time`, `get_weather`); the binary adds ledger-backed `calendar_search`, `create_reminder`, `email_search`, and the `memory_forget` proposal tool. |
+| `mimir-core` | Config, OpenAI-compatible LLM client, bounded agent harness, tool registry (`memory_recall`, `memory_reflect`, `memory_remember`, `get_current_time`, `get_weather`, `maps_lookup`); the binary adds ledger-backed `calendar_search`, `create_calendar_event`, `create_reminder`, `email_search`, and the `memory_forget` proposal tool. |
 | `mimir-memory` | The `Memory` trait, the Hindsight REST adapter, an in-memory fake, and the document-id / tag conventions. |
 | `mimir-agency` | Triggers, TOML rules, scoring, policy, the SQLite operational ledger, the action/agent/notifier boundaries, the engine, scheduler and webhook verification. |
 | `mimir-calendar` | iCalendar `VEVENT` parsing and a small CalDAV transport client. |
@@ -98,6 +101,13 @@ mimir decisions
 
 ```bash
 mimir hooks register
+```
+
+Ask the agent to put appointments in your calendar and it adds them straight away (Mimir keeps its own calendar in the ledger; connect `[actions.calendar]` to mirror them into a CalDAV calendar):
+
+```bash
+mimir run "Flat viewing today at 5pm in Lavender Hill, Clapham — add it to my calendar"
+mimir events
 ```
 
 To be reminded about something later, add an internal reminder — the example `reminder.due` rule delivers it when it comes due:
@@ -161,13 +171,24 @@ notifications = "system"        # or "log" for headless machines
 [actions]
 # drafts_dir = "…"                # email drafts (default: <data_dir>/drafts)
 # allow_autonomous_side_effects = false  # autonomous rules may call HA/CalDAV without approval
+# autonomous_outcomes = ["calendar_event"]  # consequential kinds autonomous rules may still run
 [actions.home_assistant]
 # base_url = "http://homeassistant.local:8123"
 # token_env = "HOME_ASSISTANT_TOKEN"   # or token = "…"
 [actions.calendar]
-# url = "https://caldav.example.com/cal/"
+# url = "https://caldav.example.com/cal/"   # events Mimir creates are also written here
+# account = "mimir"                # label created events are stored under
 # username = "you@example.com"
 # password_env = "CALDAV_PW"           # or token_env = "CALDAV_TOKEN"
+
+[maps]
+# Geocoding and travel times for `maps_lookup`. Defaults are keyless OpenStreetMap
+# services (Nominatim + OSRM); point them at any compatible provider if you prefer.
+# geocode_url = "https://nominatim.openstreetmap.org"
+# driving_url = "https://routing.openstreetmap.de/routed-car/route/v1/driving"
+# cycling_url = "https://routing.openstreetmap.de/routed-bike/route/v1/bike"
+# walking_url = "https://routing.openstreetmap.de/routed-foot/route/v1/foot"
+# timeout_secs = 15
 
 [paths]
 # data_dir = "…"                # ledger.sqlite, mimir.log, mimir.pid

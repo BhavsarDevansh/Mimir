@@ -80,6 +80,7 @@ pub async fn run_daemon(config: Config) -> anyhow::Result<()> {
             clock.clone(),
         )
         .with_autonomous_side_effects(config.actions.allow_autonomous_side_effects)
+        .with_autonomous_outcomes(config.actions.autonomous_outcomes.iter().cloned())
         .with_context_provider(context_provider),
     );
 

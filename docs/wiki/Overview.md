@@ -112,6 +112,29 @@ notify_title = "Morning brief — {{date}}"
 
 Schedules accept `HH:MM`, `weekdays HH:MM`, `weekends HH:MM`, `mon,thu 18:30`, or `every 6h`. Wall-clock schedules only fire within ten minutes of the scheduled time, so a daemon started later in the day does not replay a missed morning brief; each slot fires once. After editing the rule, run `mimir reload` — no restart needed.
 
+## Calendar and maps
+
+Ask Mimir in plain words and it puts the appointment in your calendar:
+
+```bash
+mimir run "Flat viewing today at 5pm in Lavender Hill, Clapham — add it to my calendar"
+mimir events
+```
+
+Mimir keeps its own calendar in its ledger, so this works with no extra setup: the event appears in `mimir events`, is searchable by the agent (`calendar_search`), fires `event_upcoming` rules as it approaches, and is written to Hindsight as a calendar document so "when is the flat viewing?" is answerable from memory. To get those appointments onto your phone, connect a CalDAV calendar — iCloud, Google and Outlook all offer a CalDAV address with an app-specific password:
+
+```toml
+[actions.calendar]
+url = "https://caldav.example.com/cal/"
+account = "personal"        # match the label you sync with: mimir calendar sync --account personal
+username = "you@example.com"
+password_env = "CALDAV_PW"
+```
+
+You can also add an event without involving the agent: `mimir calendar add "Flat viewing" --at 2026-12-22T17:00:00Z --duration 30m --location "Lavender Hill, Clapham"` (or `--in 2h`). With `[actions.calendar]` set, every event Mimir creates is also written to that calendar (`mimir doctor` shows whether write-back is on), and a later `mimir calendar sync --account personal` merges the two copies into one record. Without it, the event stays local and the agent tells you so — nothing is lost, it just does not leave the Mac.
+
+Mimir can also look places up and work out journeys through `maps_lookup`, which uses the keyless OpenStreetMap services (Nominatim for addresses, OSRM for driving, cycling and walking). Ask "how long does it take to walk to the viewing from King's Cross, and when should I leave?" and the agent resolves both ends and answers with distance, travel time and a leave-by time rounded up to the minute. The endpoints live under `[maps]` if you would rather point Mimir at your own or a paid provider. Inside rule runs the agent can propose events too: a `managed` rule inboxes them as "Create calendar event: …" for you to approve, and an `autonomous` rule adds them directly once you list `calendar_event` in `[actions] autonomous_outcomes` (or set `allow_autonomous_side_effects = true`).
+
 ## Reminders
 
 Mimir keeps its own reminders, so "remind me in three days" works without any external calendar or task app:
@@ -131,7 +154,7 @@ By default a rule's suggestion becomes a desktop notification when you approve i
 
 - **email_draft** writes an `.eml` file to `<data_dir>/drafts` (or `actions.drafts_dir`). Nothing is sent; open the draft in your mail client.
 - **home_assistant** calls a service such as `notify.mobile_app_phone` with templated data. Set `[actions.home_assistant] base_url` plus `token_env` (or `token`).
-- **calendar_event** creates an event in a CalDAV calendar, optionally offset from the triggering event or timer (e.g. `offset = "-24h"`). Set `[actions.calendar] url` plus `username`/`password_env` or `token_env`.
+- **calendar_event** creates an event in Mimir's calendar and (when `[actions.calendar]` is set) also in that CalDAV calendar, optionally offset from the triggering event or timer (e.g. `offset = "-24h"`), with an optional `location`.
 
 `mimir inbox` shows each suggestion's `deliver=` kind before you approve it; approving runs the stored delivery and records the outcome as feedback. See `docs/rules.md` for the full field reference.
 
@@ -159,8 +182,8 @@ Because one bank is shared, Mimir is strict about what it writes: prose that rea
 
 ## Privacy and safety
 
-- Everything runs locally: the daemon listens on `127.0.0.1`, memory stays in your Hindsight instance, and the LLM is whichever OpenAI-compatible provider you configure.
-- Approvals exist for anything consequential: `managed` rules never act until you say yes, and `autonomous` rules still ask before changing anything outside Mimir (a Home Assistant call or a calendar event) unless you explicitly opt in with `[actions] allow_autonomous_side_effects = true`.
+- Everything runs locally: the daemon listens on `127.0.0.1`, memory stays in your Hindsight instance, and the LLM is whichever OpenAI-compatible provider you configure. The one deliberate exception is `maps_lookup`, which sends the place or address text to the maps endpoints in `[maps]` (OpenStreetMap's Nominatim and OSRM by default) — point `[maps]` at your own endpoint if you would rather those queries stayed on hardware you control.
+- Approvals exist for anything consequential: `managed` rules never act until you say yes, and `autonomous` rules still ask before changing anything outside Mimir (a Home Assistant call or a calendar event) unless you explicitly opt in with `[actions] allow_autonomous_side_effects = true` — or, more narrowly, allow just the outcome kinds you trust with `[actions] autonomous_outcomes = ["calendar_event"]`.
 - If you expose the daemon beyond loopback (you shouldn't need to), set `daemon.webhook_secret`, register the same secret with Hindsight, and put your own network controls in front of the API.
 - On a headless machine, set `daemon.notifications = "log"` so notifications go to the daemon log instead of trying to show desktop alerts.
 
@@ -171,4 +194,6 @@ Because one bank is shared, Mimir is strict about what it writes: prose that rea
 - **A suggestion never appears.** Confirm the rule file loads (`mimir rules list`), the event is within the look-ahead window (`mimir events`), and look at `mimir decisions` — a matching rule that ignored or skipped always leaves a record explaining why.
 - **Email rules never fire.** Check `[email] mail_root` is set, `mimir doctor` says the email check is ok, and `mimir email sync` finds files. New mail must arrive in Apple Mail's inbox and be received within `trigger_window_hours`; run `mimir decisions` to see whether the email matched a rule.
 - **`mimir calendar import` fails.** If Hindsight is unreachable the import stops before storing anything, so you can safely retry once it is back.
+- **An appointment Mimir added isn't on your phone.** Check `mimir doctor`: it reports either "local calendar only" or "CalDAV write-back to …". If it is local-only, set `[actions.calendar]` (url, account, username, password in an env var) in the config and restart the daemon; events created after that are pushed to the calendar.
+- **`maps_lookup` fails or returns nothing.** The default OpenStreetMap services are public and rate-limited; try a fuller address (street plus town), and if it keeps failing check network access or point `[maps]` at another Nominatim/OSRM endpoint.
 - **Recall is slow.** Hindsight's reranker dominates recall latency. The daemon is asynchronous so this mostly affects the first suggestion after a trigger; precomputed mental models keep the harness's standing context fast.

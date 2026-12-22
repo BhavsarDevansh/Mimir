@@ -1938,3 +1938,306 @@ notify_title = "Flight check: {{title}}"
     let stop = run_mimir(&config, &["stop"]).await;
     assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
 }
+
+/// The LLM calls `create_calendar_event` in a `mimir run`: the event lands in
+/// Mimir's calendar immediately (no inbox step for an interactive run), is
+/// retained to Hindsight as a calendar document, and shows up in `mimir events`.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_adds_a_calendar_event_directly_in_run() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/default/banks/devansh/memories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "bank_id": "devansh",
+            "items_count": 1,
+            "async": true,
+            "operation_id": "op-retain"
+        })))
+        .mount(&server)
+        .await;
+    let starts = (Utc::now() + ChronoDuration::hours(3)).to_rfc3339();
+    let arguments = json!({
+        "title": "Flat viewing",
+        "starts_at": starts,
+        "duration": "30m",
+        "location": "Lavender Hill, Clapham",
+        "description": "Ask about the boiler"
+    })
+    .to_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_mock = calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(move |_req: &wiremock::Request| {
+            if calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": { "name": "create_calendar_event", "arguments": arguments }
+                            }]
+                        }
+                    }]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "Added the flat viewing to your calendar." }
+                    }]
+                }))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+
+    let out = run_mimir(
+        &config,
+        &[
+            "run",
+            "I have a flat viewing today at 5pm in Lavender Hill, Clapham — add it to my calendar",
+            "--verbose",
+        ],
+    )
+    .await;
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Added the flat viewing to your calendar."),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stderr(&out).contains("create_calendar_event"),
+        "{}",
+        stderr(&out)
+    );
+
+    // The event was retained to Hindsight as a calendar document.
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.iter().any(|request| {
+            request.url.path() == "/v1/default/banks/devansh/memories"
+                && String::from_utf8_lossy(&request.body).contains("mimir:calendar:mimir:")
+        }),
+        "the created event should be retained as a calendar document: {:?}",
+        requests
+            .iter()
+            .map(|r| format!("{} {}", r.url.path(), String::from_utf8_lossy(&r.body)))
+            .collect::<Vec<_>>()
+    );
+
+    // The daemon's calendar view shows it (and nothing waited in the inbox).
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+    let out = run_mimir(&config, &["events", "--json"]).await;
+    assert!(out.status.success(), "events failed: {}", stderr(&out));
+    let events = json_output(&out).await;
+    let stored = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["title"] == "Flat viewing")
+        .unwrap_or_else(|| panic!("created event missing from {events}"));
+    assert_eq!(stored["location"], "Lavender Hill, Clapham");
+    assert_eq!(stored["account"], "mimir");
+    let stored_start = chrono::DateTime::parse_from_rfc3339(stored["starts_at"].as_str().unwrap())
+        .expect("stored start");
+    let stored_end = chrono::DateTime::parse_from_rfc3339(stored["ends_at"].as_str().unwrap())
+        .expect("stored end");
+    assert_eq!(
+        stored_end - stored_start,
+        ChronoDuration::minutes(30),
+        "{stored}"
+    );
+    let out = run_mimir(&config, &["inbox", "--json"]).await;
+    assert!(
+        json_output(&out).await.as_array().unwrap().is_empty(),
+        "an interactive run creates the event without an inbox approval"
+    );
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}
+
+/// An `autonomous` rule with `autonomous_outcomes = ["calendar_event"]` writes
+/// its calendar event straight to the calendar: no approval, and the event is
+/// in the ledger.
+#[tokio::test(flavor = "multi_thread")]
+async fn autonomous_rule_adds_calendar_events_without_approval_when_allowed_by_kind() {
+    let server = MockServer::start().await;
+    mount_backend(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config_with(
+        &dir,
+        &server.uri(),
+        port,
+        "\n[actions]\nautonomous_outcomes = [\"calendar_event\"]\n",
+    );
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    std::fs::write(
+        rules_dir.join("flight_checkin.toml"),
+        r#"
+name = "flight.checkin"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+within = "24h"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Flight check-in"
+body = "Check in for {{title}}"
+[deliver]
+type = "calendar_event"
+title = "Check in: {{title}}"
+offset = "-1h"
+duration = "45m"
+location = "Auckland Airport"
+"#,
+    )
+    .unwrap();
+    let ics = write_ics(&dir);
+
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+    let out = run_mimir(&config, &["calendar", "import", ics.to_str().unwrap()]).await;
+    assert!(out.status.success(), "import failed: {}", stderr(&out));
+
+    let mut created = None;
+    for _ in 0..100 {
+        let out = run_mimir(&config, &["events", "--json"]).await;
+        if out.status.success() {
+            let events = json_output(&out).await;
+            if let Some(found) = events
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["title"] == "Check in: Flight NZ123 to Wellington")
+            {
+                created = Some(found.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let created = created.expect("autonomous rule should have created the calendar event");
+    assert_eq!(created["location"], "Auckland Airport");
+    assert_eq!(created["account"], "mimir");
+
+    let out = run_mimir(&config, &["inbox", "--json"]).await;
+    assert!(
+        json_output(&out).await.as_array().unwrap().is_empty(),
+        "the allowed outcome kind must not be inboxed"
+    );
+    let out = run_mimir(&config, &["decisions", "--json"]).await;
+    let decisions = json_output(&out).await;
+    assert!(
+        decisions.as_array().unwrap().iter().any(|decision| {
+            decision["rule_name"] == "flight.checkin" && decision["outcome"] == "notified"
+        }),
+        "{decisions}"
+    );
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}
+
+/// `mimir calendar add` stores an event in Mimir's calendar without a daemon
+/// or an LLM (and retains it as a calendar document).
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_add_cli_stores_an_event_locally() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/default/banks/devansh/memories"))
+        .and(body_string_contains("mimir:calendar:mimir:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "bank_id": "devansh",
+            "items_count": 1,
+            "async": true,
+            "operation_id": "op-retain"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(&dir, &server.uri(), port);
+
+    let out = run_mimir(
+        &config,
+        &[
+            "calendar",
+            "add",
+            "Flat viewing",
+            "--at",
+            "2026-12-22T17:00:00Z",
+            "--duration",
+            "30m",
+            "--location",
+            "Lavender Hill, Clapham",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "calendar add failed: {}",
+        stderr(&out)
+    );
+    let created = json_output(&out).await;
+    assert_eq!(created["title"], "Flat viewing");
+    assert_eq!(created["location"], "Lavender Hill, Clapham");
+    assert_eq!(created["account"], "mimir");
+    assert_eq!(created["starts_at"], "2026-12-22T17:00:00Z");
+    assert_eq!(created["ends_at"], "2026-12-22T17:30:00Z");
+    assert!(
+        created["document_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("mimir:calendar:mimir:mimir-")),
+        "{created}"
+    );
+
+    // Rejections are clear: both or neither of --at/--in.
+    let out = run_mimir(
+        &config,
+        &[
+            "calendar",
+            "add",
+            "No time",
+            "--at",
+            "2026-12-22T17:00:00Z",
+            "--in",
+            "1h",
+        ],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("either --at or --in"),
+        "{}",
+        stderr(&out)
+    );
+
+    // The stored event is what the daemon lists.
+    let out = run_mimir(&config, &["start"]).await;
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+    let out = run_mimir(&config, &["events", "--json"]).await;
+    let events = json_output(&out).await;
+    assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+    assert_eq!(events[0]["title"], "Flat viewing");
+    let stop = run_mimir(&config, &["stop"]).await;
+    assert!(stop.status.success(), "stop failed: {}", stderr(&stop));
+}

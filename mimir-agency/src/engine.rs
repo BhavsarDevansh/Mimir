@@ -153,6 +153,10 @@ pub struct AgencyEngine {
     /// Whether `autonomous` rules may run consequential deliveries without
     /// approval (default false; set from `actions.allow_autonomous_side_effects`).
     allow_autonomous_side_effects: bool,
+    /// Consequential outcome kinds (`calendar_event`, …) that `autonomous`
+    /// rules may still execute without approval (set from
+    /// `actions.autonomous_outcomes`).
+    autonomous_outcomes: HashSet<String>,
     /// External context providers (weather, …).
     context_provider: Arc<dyn ContextProvider>,
 }
@@ -177,6 +181,7 @@ impl AgencyEngine {
             rule_locks: Mutex::new(HashMap::new()),
             approvals_in_flight: Mutex::new(HashSet::new()),
             allow_autonomous_side_effects: false,
+            autonomous_outcomes: HashSet::new(),
             context_provider: Arc::new(NoopContextProvider),
         }
     }
@@ -193,6 +198,26 @@ impl AgencyEngine {
     pub fn with_autonomous_side_effects(mut self, allow: bool) -> Self {
         self.allow_autonomous_side_effects = allow;
         self
+    }
+
+    /// Configure which consequential outcome kinds (e.g. `calendar_event`)
+    /// `autonomous` rules may execute without approval.
+    pub fn with_autonomous_outcomes<I, S>(mut self, outcomes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.autonomous_outcomes = outcomes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Whether an `autonomous` rule may execute `action` without approval:
+    /// safe outcomes always run; consequential ones only when all autonomous
+    /// side effects or that outcome kind specifically are allowed.
+    fn may_run_autonomously(&self, action: &DeliverAction) -> bool {
+        !action.is_consequential()
+            || self.allow_autonomous_side_effects
+            || self.autonomous_outcomes.contains(action.kind())
     }
 
     /// The operational ledger.
@@ -405,10 +430,7 @@ impl AgencyEngine {
         {
             Ok(draft) => match build_delivery(rule, trigger, &draft.title, &draft.body, now) {
                 Ok(deliver) => {
-                    if wants_autonomous
-                        && deliver.is_consequential()
-                        && !self.allow_autonomous_side_effects
-                    {
+                    if wants_autonomous && !self.may_run_autonomously(&deliver) {
                         report.outcome = "would_manage".into();
                         report
                             .reason
@@ -418,9 +440,7 @@ impl AgencyEngine {
                         let gated = draft
                             .proposals
                             .iter()
-                            .filter(|proposal| {
-                                proposal.is_consequential() && !self.allow_autonomous_side_effects
-                            })
+                            .filter(|proposal| !self.may_run_autonomously(proposal))
                             .count();
                         if gated > 0 {
                             report.outcome = "would_manage".into();
@@ -689,7 +709,7 @@ impl AgencyEngine {
         self.ledger.touch_rule_fired(&rule.name, now).await?;
         let mut queued_proposals = 0usize;
         for proposal in &draft.proposals {
-            if self.allow_autonomous_side_effects || !proposal.is_consequential() {
+            if self.may_run_autonomously(proposal) {
                 let entry = self
                     .queue_outbox(
                         None,
@@ -735,7 +755,7 @@ impl AgencyEngine {
         } else {
             String::new()
         };
-        if deliver.is_consequential() && !self.allow_autonomous_side_effects {
+        if !self.may_run_autonomously(&deliver) {
             let approval = self
                 .queue_suggestion(
                     decision_id,
@@ -1280,6 +1300,28 @@ fn proposal_approval_copy(proposal: &DeliverAction, rule_name: &str) -> (String,
             body.push_str(&format!("\nProposed by the \"{rule_name}\" rule."));
             (format!("Create reminder: {title}"), body)
         }
+        DeliverAction::CalendarEvent {
+            title,
+            starts_at,
+            ends_at,
+            description,
+            location,
+        } => {
+            let mut body = format!(
+                "Event from {} to {}.",
+                starts_at.to_rfc3339(),
+                ends_at.to_rfc3339()
+            );
+            if let Some(location) = location {
+                body.push_str(&format!("\nLocation: {location}"));
+            }
+            let description = description.trim();
+            if !description.is_empty() {
+                body.push_str(&format!("\n{description}"));
+            }
+            body.push_str(&format!("\nProposed by the \"{rule_name}\" rule."));
+            (format!("Create calendar event: {title}"), body)
+        }
         other => (
             format!("Proposed {} action from \"{rule_name}\"", other.kind()),
             format!(
@@ -1358,6 +1400,7 @@ fn build_delivery(
             offset,
             duration,
             description,
+            location,
         } => {
             let starts_at = if let Some(template) = start {
                 let rendered = render_template(template, &vars);
@@ -1401,11 +1444,17 @@ fn build_delivery(
                 .as_deref()
                 .map(|template| render_template(template, &vars))
                 .unwrap_or_else(|| body.to_string());
+            let location = location
+                .as_deref()
+                .map(|template| render_template(template, &vars))
+                .map(|rendered| rendered.trim().to_string())
+                .filter(|rendered| !rendered.is_empty());
             Ok(DeliverAction::CalendarEvent {
                 title,
                 starts_at,
                 ends_at,
                 description,
+                location,
             })
         }
     }
@@ -1948,8 +1997,126 @@ description = "Notes: {{draft_body}}"
                 starts_at: flight_start - chrono::Duration::hours(24),
                 ends_at: flight_start - chrono::Duration::hours(24) + chrono::Duration::minutes(45),
                 description: "Notes: Draft body.".into(),
+                location: None,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn calendar_event_delivery_renders_the_location_template() {
+        const RULE: &str = r#"
+name = "flight.reminder"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+[policy]
+mode = "suggest"
+[action]
+type = "agent_run"
+goal = "Prepare check-in for {{title}}"
+[deliver]
+type = "calendar_event"
+title = "Check in: {{title}}"
+offset = "-24h"
+duration = "45m"
+description = "Notes: {{draft_body}}"
+location = "{{title}} venue"
+"#;
+        let deliverer = Arc::new(RecordingDeliverer::new());
+        let engine = engine_with_deliverer(&[RULE], deliverer.clone()).await;
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "suggested");
+        let approval = engine.pending_approvals().await.unwrap().remove(0);
+        match &approval.deliver {
+            DeliverAction::CalendarEvent { location, .. } => {
+                assert_eq!(location.as_deref(), Some("Flight NZ123 venue"));
+            }
+            other => panic!("expected a calendar event approval, got {other:?}"),
+        }
+        let (title, body) = proposal_approval_copy(&approval.deliver, "flight.reminder");
+        assert_eq!(title, "Create calendar event: Check in: Flight NZ123");
+        assert!(body.contains("Location: Flight NZ123 venue"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn autonomous_calendar_events_run_without_approval_when_allowed_by_kind() {
+        const RULE: &str = r#"
+name = "auto.calendar"
+[trigger]
+kind = "event_upcoming"
+event_kind = "flight"
+within = "24h"
+[policy]
+mode = "autonomous"
+[action]
+type = "notify"
+title = "Flight tomorrow"
+body = "Check in"
+[deliver]
+type = "calendar_event"
+title = "Check in: {{title}}"
+offset = "-24h"
+duration = "45m"
+"#;
+        // Without the per-kind allowance the calendar write waits for approval.
+        let deliverer = Arc::new(RecordingDeliverer::new());
+        let engine = engine_with_deliverer(&[RULE], deliverer.clone()).await;
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "suggested", "{:?}", records[0]);
+        assert!(
+            deliverer
+                .actions()
+                .iter()
+                .all(|action| action.kind() != "calendar_event"),
+            "the calendar write must not run without approval"
+        );
+
+        // With `calendar_event` allowed by kind it delivers autonomously.
+        let deliverer = Arc::new(RecordingDeliverer::new());
+        let engine = engine_with_deliverer(&[RULE], deliverer.clone())
+            .await
+            .with_autonomous_outcomes(["calendar_event"]);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "notified", "{:?}", records[0]);
+        assert!(
+            deliverer
+                .actions()
+                .iter()
+                .any(|action| action.kind() == "calendar_event"),
+            "{:?}",
+            deliverer.actions()
+        );
+        assert!(engine.pending_approvals().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn other_consequential_outcomes_still_wait_for_approval() {
+        let ha = DeliverAction::HomeAssistant {
+            service: "notify.phone".into(),
+            data: serde_json::json!({}),
+        };
+        let (engine, deliverer, _ledger) =
+            engine_with_proposals(AUTO_AGENT_RULE, vec![ha.clone()]).await;
+        let engine = engine.with_autonomous_outcomes(["calendar_event"]);
+        let trigger = flight_trigger(5);
+        engine.submit_trigger(&trigger).await.unwrap();
+        let records = engine.process_trigger(&trigger).await.unwrap();
+        assert_eq!(records[0].outcome, "notified", "{:?}", records[0]);
+        assert!(
+            deliverer
+                .actions()
+                .iter()
+                .all(|action| !matches!(action, DeliverAction::HomeAssistant { .. })),
+            "only the allowed outcome kind may run without approval"
+        );
+        let pending = engine.pending_approvals().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].deliver, ha);
     }
 
     #[tokio::test]

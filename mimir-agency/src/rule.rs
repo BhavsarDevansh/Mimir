@@ -289,6 +289,9 @@ pub enum RuleDeliver {
         /// Description template (default: the draft body).
         #[serde(default)]
         description: Option<String>,
+        /// Location template (optional).
+        #[serde(default)]
+        location: Option<String>,
     },
 }
 

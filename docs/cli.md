@@ -19,14 +19,23 @@ Every command accepts `--config <path>` to override the config file.
 | `mimir run <task> [--context <text>]… [--verbose]` | Run one bounded harness task with the default tools and print the answer. Tool progress lines are printed to stderr while it works; `--verbose` also prints each tool call and its output preview. |
 | `mimir chat [--no-remember]` | Read lines from stdin and answer each with the harness (tool progress lines go to stderr). Retains each exchange as its own `mimir:chat:<session>-<turn>` document unless `--no-remember`. Exit with `exit`, `quit`, or EOF. |
 
-Both work without the daemon; they need only the config and Hindsight.
+Both work without the daemon; they need only the config and Hindsight. `mimir run` and `mimir chat` create reminders and calendar events directly (you are present), unlike rule runs where the same tools produce proposals that the rule's policy routes.
+
+Adding an appointment from a sentence:
+
+```bash
+mimir run "Flat viewing today at 5pm in Lavender Hill, Clapham — add it to my calendar"
+mimir events
+```
+
+The agent calls `create_calendar_event` (title, start, optional duration/end, location, description) and the event is stored in Mimir's calendar immediately — searchable with `calendar_search`, visible to `event_upcoming` rules, and retained in Hindsight as a calendar document. With `[actions.calendar]` configured the same event is also written to your CalDAV calendar; without it the event stays local (the tool's answer says so). For journeys and "when should I leave" questions the agent uses `maps_lookup` (geocoding plus travel times over the keyless OpenStreetMap services configured in `[maps]`).
 
 ## Inbox
 
 | Command | Description |
 |---|---|
-| `mimir inbox [--all] [--limit N] [--json]` | Pending suggestions (or history with `--all`); each shows its delivery target (`deliver=notify`, `email_draft`, `home_assistant`, `calendar_event`, `memory_forget`, or `create_reminder`). |
-| `mimir approve APPROVAL_ID [--json]` | Execute the suggestion's delivery (notification, email draft, Home Assistant call, calendar event, or approved memory forget), mark it executed, retain acceptance feedback (skipped for memory forgets). If the transport fails, exits non-zero, marks the approval failed, and leaves a pending outbox entry scheduled for retry. |
+| `mimir inbox [--all] [--limit N] [--json]` | Pending suggestions (or history with `--all`); each shows its delivery target (`deliver=notify`, `email_draft`, `home_assistant`, `calendar_event`, `memory_forget`, `create_reminder`, or `create_calendar_event` proposals, which arrive as `calendar_event`). |
+| `mimir approve APPROVAL_ID [--json]` | Execute the suggestion's delivery (notification, email draft, Home Assistant call, calendar event, reminder, or approved memory forget), mark it executed, retain acceptance feedback (skipped for memory forgets). If the transport fails, exits non-zero, marks the approval failed, and leaves a pending outbox entry scheduled for retry. |
 | `mimir reject APPROVAL_ID [--json]` | Mark it rejected and retain rejection feedback. |
 | `mimir retry APPROVAL_ID [--json]` | Retry a failed approval's delivery immediately (bypassing the outbox backoff); on success the approval becomes executed and acceptance feedback is retained. 404 unknown, 409 not failed. |
 | `mimir outbox [--all] [--limit N] [--json]` | List pending-retry and failed deliveries (with `--all`, delivered ones too): status, attempts, next attempt time, rule, last error, and linked approval id. |
@@ -82,17 +91,18 @@ The daemon scans the store every `[email] sync_interval_secs` (default 300; 0 di
 | `mimir hooks register [--url url] [--secret s] [--event type]… [--json]` | Register Mimir's webhook receiver on the Hindsight bank (`--url` defaults to `http://<daemon.listen>/hooks/hindsight`; the secret defaults to `daemon.webhook_secret`, which `mimir init` now generates). |
 | `mimir hooks list [--json]` | List the bank's registered webhooks. |
 | `mimir hooks remove <id>` | Delete a webhook from the bank. |
-| `mimir doctor [--json]` | Check config, rules, Hindsight `/health`, LLM config, daemon status, and the delivery outbox (fails when any delivery gave up after retries). Exits non-zero if a check fails. |
+| `mimir doctor [--json]` | Check config, rules, Hindsight `/health`, LLM config, daemon status, the delivery outbox (fails when any delivery gave up after retries), the email store, and the calendar write-back (local-only, or CalDAV with resolved credentials). Exits non-zero if a check fails. |
 | `mimir reload [--json]` | Re-read the rules directory in the running daemon without restarting (`POST /reload`; SIGHUP does the same). |
 
 ## Calendar and audit
 
 | Command | Description |
 |---|---|
+| `mimir calendar add <title> (--at <rfc3339> \| --in <duration>) [--duration 30m] [--ends-at <rfc3339>] [--location <text>] [--description <text>] [--json]` | Add an event to Mimir's calendar (and to the CalDAV calendar when `[actions.calendar]` is configured) with the same validation the agent tools use. Needs no daemon or LLM; retains the event as a calendar document, so a reachable Hindsight is required. |
 | `mimir calendar sync --url <caldav-url> (--username u --password-env VAR \| --token-env VAR) [--account default] [--full]` | Run a CalDAV sync-collection (incremental via a per-account sync token stored in the ledger; `--full` ignores it), retain/import changed events via the daemon, and propagate server-reported deletions (the stored record and its Hindsight document are removed). Cancelled events tombstone their stored record the same way; recurring VEVENTs are folded into one series record (with EXDATEs and RECURRENCE-ID overrides) whose occurrences the scheduler expands. Credentials are read from environment variables. |
 | `mimir calendar import <file.ics> [--account default]` | Parse an `.ics` file, retain each event's document via the daemon, store the typed event record. Cancelled events tombstone a stored record with the same id (and remove its memory document). |
 | `mimir calendar parse <file.ics> [--account default] [--json]` | Parse and print the events without the daemon. |
-| `mimir events [--json]` | List stored calendar events. |
+| `mimir events [--json]` | List stored calendar events, including ones Mimir created itself (account `mimir`, or `[actions.calendar] account`). |
 | `mimir decisions [--limit N] [--json]` | Decision audit log: time, rule, outcome, score, reason, evidence. |
 | `mimir trigger <file-or-dash> [--json]` | Submit a trigger JSON to the daemon (handy for testing a rule). |
 

@@ -164,9 +164,7 @@ impl CalDavClient {
             return Err(CalendarError::NotAuthenticated);
         }
         if status == reqwest::StatusCode::PRECONDITION_FAILED {
-            return Err(CalendarError::Other(format!(
-                "PUT precondition failed (etag mismatch): HTTP {status}"
-            )));
+            return Err(CalendarError::PreconditionFailed);
         }
         if !status.is_success() {
             return Err(CalendarError::Other(format!(
@@ -296,5 +294,26 @@ END:VCALENDAR</cal:calendar-data>
             .await
             .unwrap();
         assert_eq!(result.etag.as_deref(), Some("\"etag-new\""));
+    }
+
+    #[tokio::test]
+    async fn put_event_reports_a_412_precondition_as_precondition_failed() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/cal/taken.ics"))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = basic_client();
+        let err = client
+            .put_event(
+                &format!("{}/cal/taken.ics", server.uri()),
+                "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CalendarError::PreconditionFailed), "{err:?}");
     }
 }

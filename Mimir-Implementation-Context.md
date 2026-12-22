@@ -10,8 +10,8 @@ Read `docs/architecture.md` first for the design, `docs/roadmap.md` for the dire
 
 ## Workspace layout
 
-- `mimir/` — binary crate: clap CLI (`cli.rs`, `commands.rs`), daemon (`daemon.rs`), loopback HTTP API (`server.rs`), typed daemon client (`client.rs`), delivery transports (`delivery.rs`), external context provider (`context_provider.rs`), ledger-backed tools (`tools.rs`), harness bridge (`harness_runner.rs`), ICS import helper (`calendar_import.rs`), end-to-end test (`tests/slice0_e2e.rs`).
-- `mimir-core/` — `config.rs` (config + env overrides + example TOML), `llm.rs` (OpenAI-compatible client), `harness.rs` (bounded tool loop), `tools/` (trait, registry, builtin tools).
+- `mimir/` — binary crate: clap CLI (`cli.rs`, `commands.rs`), daemon (`daemon.rs`), loopback HTTP API (`server.rs`), typed daemon client (`client.rs`), delivery transports (`delivery.rs`), calendar writes (`calendar_write.rs`), external context provider (`context_provider.rs`), ledger-backed tools (`tools.rs`), harness bridge (`harness_runner.rs`), ICS import helper (`calendar_import.rs`), mail store scanner (`mail_source.rs`), end-to-end test (`tests/slice0_e2e.rs`).
+- `mimir-core/` — `config.rs` (config + env overrides + example TOML), `llm.rs` (OpenAI-compatible client), `harness.rs` (bounded tool loop), `maps.rs` (geocoding/travel-time client + `maps_lookup` tool), `tools/` (trait, registry, builtin tools).
 - `mimir-memory/` — `types.rs` (Mimir-owned memory types + validation), `conventions.rs` (document-id and namespaced tag helpers), `memory.rs` (`Memory` trait), `hindsight.rs` (REST adapter), `fake.rs` (in-memory double).
 - `mimir-agency/` — `trigger.rs`, `event.rs`, `rule.rs`, `schedule.rs`, `context.rs`, `scoring.rs`, `policy.rs`, `ledger.rs`, `engine.rs`, `actions.rs`, `feedback.rs`, `scheduler.rs`, `webhook.rs`, `clock.rs`, `error.rs`.
 - `mimir-calendar/` — `ical.rs` (VEVENT parsing, UTC/TZID resolution), `caldav/` (CalDAV client, XML parsing).
@@ -44,7 +44,12 @@ Deliveries go through the outbox (`mimir-agency::outbox` + the ledger's `outbox`
 
 Memory curation: remembers/updates are automatic through `memory_remember`; `memory_forget` is a binary ledger-backed tool that only queues a `memory_forget` approval (rule `memory.curation`), which the engine executes through the deliverer as `Memory::delete_document` when approved. Memory-curation approvals skip preference-feedback documents.
 
-Structured proposals: in rule runs `HarnessRunner` swaps `create_reminder` for `ProposedCreateReminderTool`, which records `DeliverAction::CreateReminder` proposals into `AgentRunOutput::proposals`; the engine applies safe proposals automatically for `autonomous` rules and queues approvals for `managed` rules (or consequential proposals). `SystemDeliverer` executes `CreateReminder` by writing a `Reminder::from_proposal` into the ledger. Interactive CLI runs keep the direct `CreateReminderTool`.
+Structured proposals: in rule runs `HarnessRunner` swaps `create_reminder` and `create_calendar_event` for `ProposedCreateReminderTool` / `ProposedCreateCalendarEventTool`, which record `DeliverAction::CreateReminder` / `DeliverAction::CalendarEvent` proposals into `AgentRunOutput::proposals`; the engine applies safe proposals automatically for `autonomous` rules and queues approvals for `managed` rules (or consequential proposals, unless `actions.autonomous_outcomes` lists that outcome kind). `SystemDeliverer` executes `CreateReminder` by writing a `Reminder::from_proposal` into the ledger. Interactive CLI runs keep the direct tools.
 
+Calendar writes: `CalendarWriter` (`mimir/src/calendar_write.rs`) validates a `NewCalendarEvent`, derives a deterministic `mimir-<hex>` key, pushes to `[actions.calendar]` when configured, retains the calendar document in Hindsight, and upserts the ledger event (account `mimir` by default), so created events join `calendar_search`, `mimir events`, `event_upcoming` rules and context packs. `mimir calendar add` and `mimir doctor` (calendar check) sit on top.
+
+Maps: `mimir-core::maps` implements `MapsClient` (Nominatim geocode, OSRM route per mode) and the `maps_lookup` tool over the keyless defaults, with endpoints/timeouts in `[maps]`; the binary re-registers the tool with the configured endpoints.
+
+- Travel-aware nudges: use `maps_lookup` in a context pack so an event with a location yields a leave-by time, and connect created events to an external calendar (CalDAV write-back is implemented; daemon-side CalDAV read-back sync and updating/cancelling created events are not).
 - Richer webhook-driven standing rules (currently tag-subscription `memory_changed`).
 - Hindsight reranker tuning for faster recall (locally: per-budget candidate caps 50/100/300, 4 ONNX threads, 256-token pairs, int8 quantized MiniLM-L-6 — recall now ~1.5–3 s; the harness also caps repeated tool calls at 3 and bounds every run with `max_seconds`).

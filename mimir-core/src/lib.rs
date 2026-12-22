@@ -6,6 +6,7 @@
 pub mod config;
 pub mod harness;
 pub mod llm;
+pub mod maps;
 pub mod tools;
 
 pub use config::Config;

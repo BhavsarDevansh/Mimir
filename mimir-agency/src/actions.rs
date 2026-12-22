@@ -37,7 +37,9 @@ pub enum DeliverAction {
         /// Email body (the draft body).
         body: String,
     },
-    /// Create an event through CalDAV write-back.
+    /// Create a calendar event: recorded in Mimir's own calendar (the ledger)
+    /// and, when `[actions.calendar]` is configured, written to the external
+    /// CalDAV calendar too.
     CalendarEvent {
         /// Event title.
         title: String,
@@ -47,6 +49,9 @@ pub enum DeliverAction {
         ends_at: DateTime<Utc>,
         /// Event description.
         description: String,
+        /// Event location, if given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<String>,
     },
     /// Call a Home Assistant service.
     HomeAssistant {

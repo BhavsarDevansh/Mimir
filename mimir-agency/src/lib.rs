@@ -55,7 +55,9 @@ pub use email::EmailRecord;
 pub use engine::{AgencyEngine, DecisionOutcome, DryRunReport};
 pub use error::AgencyError;
 pub use event::{
-    CalendarDeletion, CalendarEvent, EventKind, EventOverride, classify_event, events_from_vevents,
+    CalendarDeletion, CalendarEvent, EventKind, EventOverride, MAX_EVENT_DESCRIPTION_CHARS,
+    MAX_EVENT_DURATION_DAYS, MAX_EVENT_HORIZON_DAYS, MAX_EVENT_LOCATION_CHARS,
+    MAX_EVENT_TITLE_CHARS, NewCalendarEvent, classify_event, events_from_vevents,
 };
 pub use learning::{Adjustment, RuleSignals};
 pub use ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger, Pruned, RetentionPolicy};

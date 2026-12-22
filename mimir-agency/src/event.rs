@@ -8,6 +8,8 @@ use mimir_memory::conventions::{document_id, slug, tag};
 use mimir_memory::{RetainDoc, RetainItem};
 use serde::{Deserialize, Serialize};
 
+use crate::error::AgencyError;
+
 /// Coarse event classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -403,6 +405,185 @@ impl CalendarEvent {
     }
 }
 
+/// Maximum characters of an event title Mimir creates.
+pub const MAX_EVENT_TITLE_CHARS: usize = 200;
+/// Maximum characters of an event location Mimir creates.
+pub const MAX_EVENT_LOCATION_CHARS: usize = 300;
+/// Maximum characters of an event description Mimir creates.
+pub const MAX_EVENT_DESCRIPTION_CHARS: usize = 2000;
+/// Maximum event duration Mimir creates (30 days).
+pub const MAX_EVENT_DURATION_DAYS: i64 = 30;
+/// How far ahead Mimir will create an event (5 years).
+pub const MAX_EVENT_HORIZON_DAYS: i64 = 5 * 365;
+
+/// A validated calendar event Mimir is about to create.
+///
+/// The fields are bounded and sanitised in [`NewCalendarEvent::new`] so a
+/// model-proposed or rule-templated event can never write arbitrary text or
+/// far-future rows into the ledger or the external calendar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewCalendarEvent {
+    /// Event title (trimmed, single line).
+    pub title: String,
+    /// Start time (UTC).
+    pub starts_at: DateTime<Utc>,
+    /// End time (UTC), strictly after `starts_at`.
+    pub ends_at: DateTime<Utc>,
+    /// Optional location.
+    pub location: Option<String>,
+    /// Optional description.
+    pub description: Option<String>,
+}
+
+impl NewCalendarEvent {
+    /// Validate and normalise an event to create.
+    ///
+    /// Rejects an empty or over-long title, control characters, a non-positive
+    /// or over-long duration, and a start beyond the five-year horizon.
+    pub fn new(
+        title: &str,
+        starts_at: DateTime<Utc>,
+        ends_at: DateTime<Utc>,
+        location: Option<&str>,
+        description: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Self, AgencyError> {
+        let title = required_text(title, "title", MAX_EVENT_TITLE_CHARS)?;
+        let location = optional_text(location, "location", MAX_EVENT_LOCATION_CHARS)?;
+        let description =
+            optional_multiline_text(description, "description", MAX_EVENT_DESCRIPTION_CHARS)?;
+        if ends_at <= starts_at {
+            return Err(AgencyError::InvalidInput(
+                "event end must be after its start".into(),
+            ));
+        }
+        let duration = ends_at - starts_at;
+        if duration > chrono::Duration::days(MAX_EVENT_DURATION_DAYS) {
+            return Err(AgencyError::InvalidInput(format!(
+                "event is longer than {MAX_EVENT_DURATION_DAYS} days"
+            )));
+        }
+        if starts_at > now + chrono::Duration::days(MAX_EVENT_HORIZON_DAYS) {
+            return Err(AgencyError::InvalidInput(
+                "event start is more than five years ahead".into(),
+            ));
+        }
+        Ok(Self {
+            title,
+            starts_at,
+            ends_at,
+            location,
+            description,
+        })
+    }
+
+    /// Deterministic VEVENT key for this event in `account`.
+    ///
+    /// Derived from the account and the event's intrinsic fields, so a retried
+    /// delivery updates the same record instead of creating a duplicate.
+    pub fn key(&self, account: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(account.as_bytes());
+        hasher.update([0]);
+        hasher.update(self.title.as_bytes());
+        hasher.update([0]);
+        hasher.update(self.starts_at.to_rfc3339().as_bytes());
+        hasher.update([0]);
+        hasher.update(self.ends_at.to_rfc3339().as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        format!("mimir-{}", &digest[..16])
+    }
+
+    /// Build the operational record for this event.
+    ///
+    /// `href` is the CalDAV resource href when the event is also written to an
+    /// external calendar; keeping it lets a later CalDAV sync (and its
+    /// deletions) reconcile with the same record.
+    pub fn into_event(self, account: &str, key: &str, href: Option<&str>) -> CalendarEvent {
+        let account = slug(account);
+        let source = format!("calendar:{account}");
+        let id = format!("{source}:{key}");
+        let document_id = document_id("calendar", &format!("{account}:{key}"));
+        let event_kind = classify_event(&self.title, self.location.as_deref());
+        CalendarEvent {
+            id,
+            account,
+            source,
+            key: key.to_string(),
+            href: href.map(str::to_string),
+            uid: Some(key.to_string()),
+            title: self.title,
+            starts_at: self.starts_at,
+            ends_at: Some(self.ends_at),
+            location: self.location,
+            description: self.description,
+            status: Some("CONFIRMED".to_string()),
+            recurrence_rule: None,
+            timezone: None,
+            exdates: Vec::new(),
+            overrides: Vec::new(),
+            attendees: Vec::new(),
+            organizer: None,
+            event_kind,
+            document_id,
+        }
+    }
+}
+
+fn required_text(value: &str, field: &str, max_chars: usize) -> Result<String, AgencyError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(AgencyError::InvalidInput(format!("{field} is empty")));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(AgencyError::InvalidInput(format!(
+            "{field} is longer than {max_chars} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(AgencyError::InvalidInput(format!(
+            "{field} contains control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn optional_text(
+    value: Option<&str>,
+    field: &str,
+    max_chars: usize,
+) -> Result<Option<String>, AgencyError> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(text) => required_text(text, field, max_chars).map(Some),
+    }
+}
+
+fn optional_multiline_text(
+    value: Option<&str>,
+    field: &str,
+    max_chars: usize,
+) -> Result<Option<String>, AgencyError> {
+    let Some(trimmed) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().count() > max_chars {
+        return Err(AgencyError::InvalidInput(format!(
+            "{field} is longer than {max_chars} characters"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(AgencyError::InvalidInput(format!(
+            "{field} contains control characters"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 /// Build operational events from parsed `VEVENT`s, folding recurrences.
 ///
 /// VEVENTs sharing a UID are grouped: the master (no `RECURRENCE-ID`) keeps
@@ -687,5 +868,95 @@ mod tests {
             classify_event("Team offsite", Some("Wellington Airport")),
             EventKind::Flight
         );
+    }
+
+    #[test]
+    fn new_event_validates_bounds_and_builds_a_record() {
+        let now = at("2026-12-22T10:00:00Z");
+        let draft = NewCalendarEvent::new(
+            "  Flat viewing  ",
+            at("2026-12-22T17:00:00Z"),
+            at("2026-12-22T17:30:00Z"),
+            Some("Lavender Hill, Clapham"),
+            Some("Bring passport"),
+            now,
+        )
+        .unwrap();
+        assert_eq!(draft.title, "Flat viewing");
+        assert_eq!(draft.location.as_deref(), Some("Lavender Hill, Clapham"));
+        let key = draft.key("mimir");
+        assert!(key.starts_with("mimir-") && key.len() == 22, "{key}");
+        // The key is deterministic: the same event in the same account maps to
+        // the same record (so a retried delivery updates instead of duplicating).
+        assert_eq!(key, draft.clone().key("mimir"));
+        assert_ne!(key, draft.clone().key("work"));
+
+        let event = draft.into_event("mimir", &key, Some("https://cal.example/mimir/1.ics"));
+        assert_eq!(event.id, format!("calendar:mimir:{key}"));
+        assert_eq!(event.document_id, format!("mimir:calendar:mimir:{key}"));
+        assert_eq!(event.uid.as_deref(), Some(key.as_str()));
+        assert_eq!(
+            event.href.as_deref(),
+            Some("https://cal.example/mimir/1.ics")
+        );
+        assert_eq!(event.status.as_deref(), Some("CONFIRMED"));
+        assert_eq!(event.event_kind, EventKind::Appointment);
+        assert_eq!(event.ends_at, Some(at("2026-12-22T17:30:00Z")));
+    }
+
+    #[test]
+    fn new_event_rejects_bad_input() {
+        let now = at("2026-12-22T10:00:00Z");
+        let start = at("2026-12-22T17:00:00Z");
+        let err = NewCalendarEvent::new("  ", start, start, None, None, now).unwrap_err();
+        assert!(err.to_string().contains("title is empty"), "{err}");
+        let err = NewCalendarEvent::new("x".repeat(201).as_str(), start, start, None, None, now)
+            .unwrap_err();
+        assert!(err.to_string().contains("title is longer"), "{err}");
+        let err = NewCalendarEvent::new("A\nB", start, start, None, None, now).unwrap_err();
+        assert!(err.to_string().contains("control characters"), "{err}");
+        let err = NewCalendarEvent::new("Viewing", start, start, None, None, now).unwrap_err();
+        assert!(err.to_string().contains("end must be after"), "{err}");
+        let err = NewCalendarEvent::new(
+            "Viewing",
+            start,
+            start + chrono::Duration::days(31),
+            None,
+            None,
+            now,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("longer than 30 days"), "{err}");
+        let err = NewCalendarEvent::new(
+            "Viewing",
+            now + chrono::Duration::days(5 * 365 + 1),
+            now + chrono::Duration::days(5 * 365 + 2),
+            None,
+            None,
+            now,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("five years"), "{err}");
+        let err = NewCalendarEvent::new(
+            "Viewing",
+            start,
+            start + chrono::Duration::hours(1),
+            Some("x".repeat(301).as_str()),
+            None,
+            now,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("location is longer"), "{err}");
+        // Blank optional fields normalise to absent.
+        let draft = NewCalendarEvent::new(
+            "Viewing",
+            start,
+            start + chrono::Duration::hours(1),
+            Some("  "),
+            Some(""),
+            now,
+        )
+        .unwrap();
+        assert!(draft.location.is_none() && draft.description.is_none());
     }
 }

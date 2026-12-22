@@ -167,6 +167,7 @@ pub fn format_vevent(
     starts_at: DateTime<Utc>,
     ends_at: DateTime<Utc>,
     description: Option<&str>,
+    location: Option<&str>,
 ) -> String {
     let mut lines = vec![
         "BEGIN:VCALENDAR".to_string(),
@@ -179,6 +180,9 @@ pub fn format_vevent(
         format!("DTEND:{}", ends_at.format("%Y%m%dT%H%M%SZ")),
         format!("SUMMARY:{}", escape_ical_text(summary)),
     ];
+    if let Some(location) = location.map(str::trim).filter(|l| !l.is_empty()) {
+        lines.push(format!("LOCATION:{}", escape_ical_text(location)));
+    }
     if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
         lines.push(format!("DESCRIPTION:{}", escape_ical_text(description)));
     }
@@ -373,6 +377,7 @@ END:VCALENDAR\r\n";
                 .unwrap()
                 .with_timezone(&Utc),
             Some("Line one\nLine two"),
+            Some("Flat 2, Lavender Hill; London"),
         );
         assert!(ical.starts_with("BEGIN:VCALENDAR\r\n"));
         assert!(ical.ends_with("END:VCALENDAR\r\n"));
@@ -380,7 +385,26 @@ END:VCALENDAR\r\n";
         assert!(ical.contains("DTSTART:20261220T090000Z\r\n"));
         assert!(ical.contains("DTEND:20261220T093000Z\r\n"));
         assert!(ical.contains("SUMMARY:Check in\\, online\\; now\r\n"));
+        assert!(ical.contains("LOCATION:Flat 2\\, Lavender Hill\\; London\r\n"));
         assert!(ical.contains("DESCRIPTION:Line one\\nLine two\r\n"));
+    }
+
+    #[test]
+    fn format_vevent_omits_blank_location() {
+        let ical = format_vevent(
+            "mimir-2",
+            "Flat viewing",
+            DateTime::parse_from_rfc3339("2026-12-22T17:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            DateTime::parse_from_rfc3339("2026-12-22T17:30:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            None,
+            Some("   "),
+        );
+        assert!(!ical.contains("LOCATION:"));
+        assert!(!ical.contains("DESCRIPTION:"));
     }
 
     #[test]

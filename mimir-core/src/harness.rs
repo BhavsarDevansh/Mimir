@@ -10,14 +10,15 @@ use thiserror::Error;
 use crate::llm::{LlmClient, LlmError, Message};
 use crate::tools::ToolRegistry;
 use crate::tools::builtins::{
-    TOOL_GET_CURRENT_TIME, TOOL_GET_WEATHER, TOOL_MEMORY_FORGET, TOOL_MEMORY_RECALL,
-    TOOL_MEMORY_REMEMBER,
+    TOOL_GET_CURRENT_TIME, TOOL_GET_WEATHER, TOOL_MAPS_LOOKUP, TOOL_MEMORY_FORGET,
+    TOOL_MEMORY_RECALL, TOOL_MEMORY_REMEMBER,
 };
 
 /// Default system prompt. Role and goals only — behaviour lives in Rust.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are Mimir, a local personal assistant that acts on behalf of its user.
-You have tools to consult the user's long-term memory (memory_recall, and memory_reflect when enabled), to store or update what you learn (memory_remember), and to propose forgetting a memory (memory_forget — the user approves or rejects it in their inbox before anything is deleted), plus a clock, weather, the user's calendar (calendar_search), and internal reminders (create_reminder).
+You have tools to consult the user's long-term memory (memory_recall, and memory_reflect when enabled), to store or update what you learn (memory_remember), and to propose forgetting a memory (memory_forget — the user approves or rejects it in their inbox before anything is deleted), plus a clock, weather, maps (maps_lookup: geocode places and estimate travel times), the user's calendar (calendar_search, and create_calendar_event to add appointments), and internal reminders (create_reminder).
+When the user asks you to add something to their calendar, use create_calendar_event directly rather than only setting a reminder; when an appointment has a location and the user may need to travel to it, you can use maps_lookup to work out the journey and mention when to leave.
 Use memory_recall when the task depends on what you know about the user, their preferences, or their history; it is the fast path. Memory recall takes a couple of seconds per call, so usually one focused query is enough — try at most two or three, then answer with what you have. memory_reflect is slower synthesis, so only use it when recall alone is not enough. Do not invent facts about the user.
 When you have enough information, answer directly and concisely in plain prose. Never mention tool names, ids, or internal bookkeeping in the final answer.";
 
@@ -351,6 +352,7 @@ pub fn default_tool_names() -> Vec<String> {
         TOOL_MEMORY_FORGET.to_string(),
         TOOL_GET_CURRENT_TIME.to_string(),
         TOOL_GET_WEATHER.to_string(),
+        TOOL_MAPS_LOOKUP.to_string(),
     ]
 }
 

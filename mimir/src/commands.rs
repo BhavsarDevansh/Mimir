@@ -250,7 +250,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
             context,
             verbose,
         } => cmd_run(config_arg.as_ref(), task, context, verbose).await,
-        Commands::Chat { no_remember } => cmd_chat(config_arg.as_ref(), no_remember).await,
+        Commands::Chat { remember } => cmd_chat(config_arg.as_ref(), remember).await,
         Commands::Inbox { all, limit, json } => {
             cmd_inbox(config_arg.as_ref(), all, limit, json).await
         }
@@ -508,7 +508,7 @@ async fn cmd_run(
     Ok(())
 }
 
-async fn cmd_chat(config_arg: Option<&PathBuf>, no_remember: bool) -> Result<()> {
+async fn cmd_chat(config_arg: Option<&PathBuf>, remember: bool) -> Result<()> {
     let (config, _) = load_config(config_arg)?;
     let memory = memory_from_config(&config)?;
     let harness = build_harness(&config, memory.clone(), true).await?;
@@ -544,10 +544,11 @@ async fn cmd_chat(config_arg: Option<&PathBuf>, no_remember: bool) -> Result<()>
         {
             Ok(outcome) => {
                 println!("{}\n", outcome.text);
-                if !no_remember {
-                    // One document per exchange, with its own id: Hindsight
-                    // rejects batches that repeat a document_id, and each
-                    // exchange only needs processing once.
+                if remember {
+                    // Opt-in only: a chat turn is conversation, not a durable
+                    // fact about the user. When asked for, it is one document
+                    // per exchange with its own id, because Hindsight rejects
+                    // batches that repeat a document_id.
                     turn += 1;
                     let doc_id = document_id("chat", &format!("{session_id}-{turn}"));
                     let doc = RetainDoc::new(doc_id)

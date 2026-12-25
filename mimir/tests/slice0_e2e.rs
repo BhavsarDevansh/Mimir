@@ -422,7 +422,7 @@ async fn harness_cli_run_and_chat_use_the_mock_llm() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_mimir"))
         .arg("--config")
         .arg(&config)
-        .args(["chat", "--no-remember"])
+        .arg("chat")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -437,6 +437,19 @@ async fn harness_cli_run_and_chat_use_the_mock_llm() {
     let chat_stdout = stdout(&output);
     assert!(chat_stdout.contains("Mimir chat"), "{chat_stdout}");
     assert!(chat_stdout.contains("raincoat"), "{chat_stdout}");
+
+    // Chat does not retain turns unless `--remember` is passed: a chat turn is
+    // conversation, not a durable fact about the user.
+    let retains = server
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .filter(|r| {
+            r.method.as_str() == "POST" && r.url.path() == "/v1/default/banks/devansh/memories"
+        })
+        .count();
+    assert_eq!(retains, 0, "chat retained a turn without --remember");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -450,7 +463,7 @@ async fn chat_remembers_each_turn_as_its_own_document() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_mimir"))
         .arg("--config")
         .arg(&config)
-        .arg("chat")
+        .args(["chat", "--remember"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

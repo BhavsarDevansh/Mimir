@@ -1,5 +1,10 @@
-//! Feedback documents: the outcome of a proactive decision, retained back
-//! into the memory bank so consolidation can learn preferences from it.
+//! Feedback documents: the user's verdict on a suggestion (approved or
+//! rejected), retained back into the memory bank so consolidation can learn
+//! preferences from it.
+//!
+//! Automatic deliveries are not retained: "a notification was sent" is
+//! bookkeeping, not a user preference, and the delivery events already live in
+//! the operational ledger. Only a decision the user made is feedback.
 //!
 //! Retention hygiene applies here too: the content is plain prose about what
 //! the user did; ids and rule names live in tags and metadata.
@@ -51,32 +56,6 @@ pub fn approval_feedback_doc(approval: &Approval, accepted: bool, now: DateTime<
         .tag(tag::feedback("approval"))
         .tag(outcome_tag)
         .tag(tag::rule(&approval.rule_name))
-        .item(item)
-}
-
-/// Build the feedback document for a delivery made automatically.
-pub fn delivered_feedback_doc(
-    rule_name: &str,
-    trigger_id: &str,
-    kind: &str,
-    title: &str,
-    body: &str,
-    now: DateTime<Utc>,
-) -> RetainDoc {
-    let content = format!(
-        "Mimir delivered \"{title}\" (via {kind}) from the \"{rule_name}\" rule: {}",
-        cap(body, MAX_BODY_CHARS)
-    );
-    let item = RetainItem::new(content)
-        .with_context("Record of an automatic Mimir delivery")
-        .with_timestamp(now)
-        .with_metadata("rule", rule_name.to_string())
-        .with_metadata("trigger_id", trigger_id.to_string());
-    RetainDoc::new(document_id("feedback", &format!("auto-{trigger_id}")))
-        .tag(tag::SOURCE_MIMIR)
-        .tag(tag::feedback("notification"))
-        .tag(tag::OUTCOME_DELIVERED)
-        .tag(tag::rule(rule_name))
         .item(item)
 }
 
@@ -140,14 +119,5 @@ mod tests {
         a.body = "x".repeat(5000);
         let doc = approval_feedback_doc(&a, true, now);
         assert!(doc.items[0].content.chars().count() < 1100);
-    }
-
-    #[test]
-    fn delivered_feedback_document_is_unique_per_trigger() {
-        let now = approval().created_at;
-        let doc =
-            delivered_feedback_doc("flight.prep", "trigger-1", "notify", "Title", "Body", now);
-        assert_eq!(doc.document_id, "mimir:feedback:auto-trigger-1");
-        assert!(doc.tags.contains(&tag::OUTCOME_DELIVERED.to_string()));
     }
 }

@@ -20,7 +20,7 @@ use crate::actions::{AgentRunRequest, AgentRunner, DeliverAction, Deliverer};
 use crate::clock::Clock;
 use crate::context::{ContextBlock, ContextProvider, NoopContextProvider, gather_context};
 use crate::error::AgencyError;
-use crate::feedback::{approval_feedback_doc, delivered_feedback_doc};
+use crate::feedback::approval_feedback_doc;
 use crate::learning::{self, Adjustment, RuleSignals, STREAK_LOOKBACK};
 use crate::ledger::{Approval, ApprovalStatus, DecisionRecord, Ledger};
 use crate::outbox::{
@@ -776,7 +776,6 @@ impl AgencyEngine {
                 ),
             });
         }
-        let kind = deliver.kind();
         let entry = self
             .queue_outbox(
                 None,
@@ -791,22 +790,9 @@ impl AgencyEngine {
         // The cooldown already started when the draft was accepted, so a
         // failed attempt's outbox retry does not race a duplicate trigger.
         match self.attempt_outbox(&entry, now).await? {
-            OutboxAttempt::Delivered => {
-                let doc = delivered_feedback_doc(
-                    &rule.name,
-                    &trigger.id,
-                    kind,
-                    &draft.title,
-                    &draft.body,
-                    now,
-                );
-                if let Err(e) = self.memory.retain(doc).await {
-                    warn!(error = %e, "failed to retain delivery feedback");
-                }
-                Ok(DecisionOutcome::Notified {
-                    title: draft.title.clone(),
-                })
-            }
+            OutboxAttempt::Delivered => Ok(DecisionOutcome::Notified {
+                title: draft.title.clone(),
+            }),
             OutboxAttempt::Failed {
                 error,
                 retry_scheduled_for,
@@ -1049,7 +1035,6 @@ impl AgencyEngine {
             match self.attempt_outbox(&entry, now).await? {
                 OutboxAttempt::Delivered => {
                     report.delivered += 1;
-                    let mut approval_completed = false;
                     if let Some(approval_id) = &entry.approval_id {
                         if let Some(mut approval) = self.ledger.approval(approval_id).await? {
                             // Normally `failed`; a crash between queueing the
@@ -1077,21 +1062,7 @@ impl AgencyEngine {
                                 self.retain_approval_feedback(&approval, true, now).await;
                                 approval.status = ApprovalStatus::Executed;
                                 approval.decided_at = Some(now);
-                                approval_completed = true;
                             }
-                        }
-                    }
-                    if !approval_completed && entry.approval_id.is_none() {
-                        let doc = delivered_feedback_doc(
-                            &entry.rule_name,
-                            &entry.trigger_id,
-                            entry.deliver.kind(),
-                            &entry.title,
-                            &entry.body,
-                            now,
-                        );
-                        if let Err(e) = self.memory.retain(doc).await {
-                            warn!(error = %e, "failed to retain delivery feedback");
                         }
                     }
                     info!(
@@ -2354,7 +2325,7 @@ start = "not-a-date"
     }
 
     #[tokio::test]
-    async fn auto_notify_rule_delivers_and_retains_feedback() {
+    async fn auto_notify_rule_delivers_without_retaining_feedback() {
         let fx = fixture(&[AUTO_RULE], FakeAgent::new("unused")).await;
         let trigger = flight_trigger(3);
         fx.engine.submit_trigger(&trigger).await.unwrap();
@@ -2366,8 +2337,10 @@ start = "not-a-date"
         assert!(sent[0].1.contains("Auckland Airport"));
 
         let feedback_id = format!("mimir:feedback:auto-{}", trigger.id);
-        let (tags, _) = fx.memory.document(&feedback_id).unwrap();
-        assert!(tags.contains(&"outcome:delivered".to_string()));
+        assert!(
+            fx.memory.document(&feedback_id).is_none(),
+            "an automatic delivery is bookkeeping, not user feedback"
+        );
     }
 
     #[tokio::test]
@@ -3005,7 +2978,8 @@ body = "{{time}}"
         let report = engine.retry_due_outbox(now(), 10).await.unwrap();
         assert_eq!(report, OutboxReport::default());
 
-        // Due with a healthy transport: delivered and feedback retained.
+        // Due with a healthy transport: delivered, and no feedback document
+        // retained (a delivery is bookkeeping, not a user decision).
         deliverer.set_fail(false);
         let report = engine.retry_due_outbox(next, 10).await.unwrap();
         assert_eq!(report.attempted, 1);
@@ -3016,11 +2990,11 @@ body = "{{time}}"
         assert_eq!(entry.attempts, 2);
         assert_eq!(deliverer.delivered().len(), 1);
         assert!(
-            memory
+            !memory
                 .document_ids()
                 .iter()
                 .any(|id| id.starts_with("mimir:feedback:")),
-            "delivery feedback should be retained on retry success"
+            "an automatic delivery should not retain a feedback document"
         );
         // Already delivered: no further retries.
         assert_eq!(

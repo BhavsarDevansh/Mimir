@@ -170,7 +170,7 @@ The deterministic score is `0.3 + 0.4*urgency + 0.2*evidence + 0.1*has_mental_mo
 Policy order: cooldown → mode → `min_score` → quiet hours.
 
 - `managed` (default) — the draft goes to the inbox (`mimir inbox`); nothing is delivered until approved.
-- `autonomous` — safe outcomes (notifications, email draft files, internal reminders) are delivered immediately and the outcome is retained as feedback. **Consequential** deliveries (Home Assistant calls, calendar writes, memory forgets) are routed through the inbox like `managed` unless `[actions] allow_autonomous_side_effects = true` is set explicitly, or that outcome kind is listed in `[actions] autonomous_outcomes` (e.g. `["calendar_event"]` lets autonomous rules add calendar events without asking). Inside `quiet_hours` (local time, window may cross midnight) an autonomous rule is downgraded to `managed`.
+- `autonomous` — safe outcomes (notifications, email draft files, internal reminders) are delivered immediately and the outcome is recorded in the operational ledger (an automatic delivery retains no feedback document). **Consequential** deliveries (Home Assistant calls, calendar writes, memory forgets) are routed through the inbox like `managed` unless `[actions] allow_autonomous_side_effects = true` is set explicitly, or that outcome kind is listed in `[actions] autonomous_outcomes` (e.g. `["calendar_event"]` lets autonomous rules add calendar events without asking). Inside `quiet_hours` (local time, window may cross midnight) an autonomous rule is downgraded to `managed`.
 - `prohibited` — record the decision and do nothing.
 
 Legacy mode names from earlier versions still parse: `suggest` → `managed`, `notify` → `autonomous`, `ignore` → `prohibited`.

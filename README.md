@@ -31,7 +31,7 @@ connectors ──▶ deterministic parse ──┬─▶ Hindsight retain (stabl
                                                         │
                                                approve / reject
                                                         │
-                                  outcome retained as feedback ─▶ consolidation ─▶ preferences
+                             approve / reject retained as feedback ─▶ consolidation ─▶ preferences
 ```
 
 The reactive side — `mimir run "…"` and `mimir chat` — runs the same bounded agent harness with memory tools over the same bank.

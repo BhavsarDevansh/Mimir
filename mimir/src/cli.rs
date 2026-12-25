@@ -47,9 +47,10 @@ pub enum Commands {
     },
     /// Chat with the agent interactively (lines from stdin, EOF to exit).
     Chat {
-        /// Do not retain the conversation in memory.
+        /// Retain each exchange in memory as a `mimir:chat:<session>-<turn>`
+        /// document. Off by default: chat turns are conversation, not user memory.
         #[arg(long)]
-        no_remember: bool,
+        remember: bool,
     },
     /// List pending suggestions in the inbox.
     Inbox {
